@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: MIT
+using System.IO;
+using System.Text.Json;
+using System.Windows;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Threading;
+using Ideorin.Archiver.Core;
+
+namespace Ideorin.Archiver.App;
+
+public static class Program
+{
+    [STAThread]
+    public static void Main()
+    {
+        var application = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
+        application.DispatcherUnhandledException += (_, e) =>
+        {
+            // No exception message, stack trace, file paths or secrets are logged.
+            try
+            {
+                AppStorage.RecordCrash(e.Exception.GetType().Name);
+            }
+            catch { }
+        };
+        application.Run(new MainWindow());
+    }
+}
+
+public sealed record Preferences
+{
+    public bool Light { get; init; }
+    public bool RememberRecent { get; init; }
+    public string[] Recent { get; init; } = [];
+    public string OutputFolder { get; init; } = "";
+    public int Conflict { get; init; }
+    public long MaxGiB { get; init; } = 100;
+    public int MaxEntries { get; init; } = 1_000_000;
+}
+
+public static class AppStorage
+{
+    private static SecurityIdentifier CurrentUser
+    {
+        get { using var identity = WindowsIdentity.GetCurrent(); return identity.User ?? throw new IOException("无法确认 Windows 用户，设置不会保存。"); }
+    }
+    public static string Path => System.IO.Path.Combine(@"E:\CHATGPT\Ideorin.Archiver\UserData", CurrentUser.Value);
+    public static string? StorageStatus { get; private set; }
+    private static SafeOutput OpenPrivateDirectory()
+    {
+        if (!Directory.Exists(@"E:\")) throw new IOException("未找到 E: 盘。设置与最近记录不会保存，也不会转存其他磁盘。");
+        var user = CurrentUser;
+        var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+        string path = Path;
+        var security = new DirectorySecurity();
+        security.SetAccessRuleProtection(true, false);
+        security.AddAccessRule(new FileSystemAccessRule(user, FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+        security.AddAccessRule(new FileSystemAccessRule(system, FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+        using var parentGuard = new SafeOutput(System.IO.Path.GetDirectoryName(path)!);
+        if (!Directory.Exists(path)) security.CreateDirectory(path);
+        // Never read the old, shared settings.json or adopt another user's directory.
+        var safe = new SafeOutput(path);
+        try
+        {
+            var directory = new DirectoryInfo(path);
+            var owner = directory.GetAccessControl(AccessControlSections.Owner).GetOwner(typeof(SecurityIdentifier));
+            if (!user.Equals(owner) && !system.Equals(owner)) throw new UnauthorizedAccessException("设置目录属于其他用户，未读取或覆盖。");
+            directory.SetAccessControl(security);
+            return safe;
+        }
+        catch { safe.Dispose(); throw; }
+    }
+    public static Preferences Load()
+    {
+        try
+        {
+            return WithPreferencesLock((safe, file) => Read(safe, file));
+        }
+        catch { StorageStatus = "用户设置无法安全读取，当前使用默认设置。不会迁移其他用户或旧共用的最近记录；请检查 E: 盘与目录权限。"; return new(); }
+    }
+
+    public static void Save(Preferences preferences) =>
+        WithPreferencesLock((safe, file) => { Write(safe, file, preferences); return preferences; });
+
+    public static Preferences Update(Func<Preferences, Preferences> change) =>
+        WithPreferencesLock((safe, file) =>
+        {
+            var current = Read(safe, file);
+            var updated = change(current);
+            if (!ReferenceEquals(current, updated)) Write(safe, file, updated);
+            return updated.RememberRecent ? updated : updated with { Recent = [] };
+        });
+
+    public static Preferences RememberArchive(string path) =>
+        Update(current => current.RememberRecent
+            ? current with { Recent = new[] { path }.Concat(current.Recent).Distinct(StringComparer.OrdinalIgnoreCase).Take(20).ToArray() }
+            : current);
+
+    private static Preferences WithPreferencesLock(Func<SafeOutput, string, Preferences> action)
+    {
+        using var mutex = new Mutex(false, @"Global\UNFOLVA-Preferences-" + CurrentUser.Value);
+        bool acquired;
+        try { acquired = mutex.WaitOne(TimeSpan.FromSeconds(3)); }
+        catch (AbandonedMutexException) { acquired = true; }
+        if (!acquired) throw new IOException("另一个启匣窗口正在保存设置，请稍后重试。");
+        try
+        {
+            using var safe = OpenPrivateDirectory();
+            var value = action(safe, System.IO.Path.Combine(Path, "settings.json"));
+            StorageStatus = null;
+            return value;
+        }
+        finally { mutex.ReleaseMutex(); }
+    }
+
+    private static Preferences Read(SafeOutput safe, string file)
+    {
+        if (!File.Exists(file)) return new();
+        using var stream = safe.OpenSourceFile(file);
+        if (stream.Length > 1024 * 1024) throw new IOException("设置文件过大。");
+        var p = JsonSerializer.Deserialize<Preferences>(stream) ?? new();
+        return p with
+        {
+            Recent = p.RememberRecent ? (p.Recent ?? []).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.OrdinalIgnoreCase).Take(20).ToArray() : [],
+            OutputFolder = p.OutputFolder ?? "",
+            Conflict = Math.Clamp(p.Conflict, 0, 2), MaxGiB = Math.Clamp(p.MaxGiB, 1, 1_000_000), MaxEntries = Math.Clamp(p.MaxEntries, 1, 10_000_000)
+        };
+    }
+
+    private static void Write(SafeOutput safe, string file, Preferences p)
+    {
+        string temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using var stream = safe.CreateTemporaryFile(temp);
+            JsonSerializer.Serialize(stream, p.RememberRecent ? p : p with { Recent = [] });
+            safe.CommitFile(stream, temp, file, true);
+        }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
+    }
+    public static void RecordCrash(string exceptionType)
+    {
+        using var safe = OpenPrivateDirectory();
+        string path = System.IO.Path.Combine(Path, "crash-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N") + ".log");
+        using var stream = safe.CreateTemporaryFile(path);
+        using var writer = new StreamWriter(stream);
+        writer.WriteLine(DateTimeOffset.Now.ToString("O") + " " + exceptionType);
+    }
+}

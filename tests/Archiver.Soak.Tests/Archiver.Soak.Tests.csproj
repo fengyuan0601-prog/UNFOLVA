@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Archiver.Core"><HintPath>$(ProductionCorePath)</HintPath><Private>true</Private></Reference>
+    <Reference Include="SharpCompress"><HintPath>$(ProductionLibraryPath)</HintPath><Private>true</Private></Reference>
+  </ItemGroup>
+</Project>

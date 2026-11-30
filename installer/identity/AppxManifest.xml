@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+ xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+ xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+ xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+ xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+ xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+ xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+ xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
+ IgnorableNamespaces="uap uap3 uap10 rescap com desktop4 desktop5">
+  <Identity Name="IDEORIN.Unfolva.Shell" Publisher="CN=IDEORIN" Version="1.0.0.5" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>启匣 UNFOLVA</DisplayName><PublisherDisplayName>IDEORIN</PublisherDisplayName>
+    <Logo>Assets\AppIcon.png</Logo><uap10:AllowExternalContent>true</uap10:AllowExternalContent>
+  </Properties>
+  <Resources><Resource Language="zh-cn" /><Resource Language="en-us" /></Resources>
+  <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26340.0" /></Dependencies>
+  <Applications>
+    <Application Id="Unfolva" Executable="Ideorin.Archiver.exe" uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">
+      <uap:VisualElements AppListEntry="none" DisplayName="启匣 UNFOLVA" Description="本地压缩与解压工具"
+        BackgroundColor="transparent" Square150x150Logo="Assets\AppIcon.png" Square44x44Logo="Assets\AppIcon.png" />
+      <Extensions>
+        <uap:Extension Category="windows.fileTypeAssociation" Executable="Ideorin.Archiver.exe" uap10:RuntimeBehavior="win32App" uap10:TrustLevel="mediumIL" uap10:Parameters="&quot;%1&quot;">
+          <uap3:FileTypeAssociation Name="unfolva.archive">
+            <uap:DisplayName>启匣压缩包</uap:DisplayName><uap:Logo>Assets\AppIcon.png</uap:Logo>
+            <uap:SupportedFileTypes><uap:FileType>.zip</uap:FileType><uap:FileType>.7z</uap:FileType><uap:FileType>.rar</uap:FileType><uap:FileType>.tar</uap:FileType><uap:FileType>.gz</uap:FileType><uap:FileType>.tgz</uap:FileType><uap:FileType>.001</uap:FileType><uap:FileType>.r00</uap:FileType><uap:FileType>.bz2</uap:FileType><uap:FileType>.tbz</uap:FileType><uap:FileType>.tbz2</uap:FileType><uap:FileType>.xz</uap:FileType><uap:FileType>.txz</uap:FileType><uap:FileType>.zst</uap:FileType><uap:FileType>.zstd</uap:FileType><uap:FileType>.tzst</uap:FileType></uap:SupportedFileTypes>
+          </uap3:FileTypeAssociation>
+        </uap:Extension>
+        <com:Extension Category="windows.comServer"><com:ComServer><com:SurrogateServer DisplayName="启匣文件命令">
+          <com:Class Id="9CA1CB78-282D-4E44-A06B-4CD96342D6EA" Path="Unfolva.Shell.dll" ThreadingModel="STA" />
+        </com:SurrogateServer></com:ComServer></com:Extension>
+        <desktop4:Extension Category="windows.fileExplorerContextMenus"><desktop4:FileExplorerContextMenus>
+          <desktop5:ItemType Type="*"><desktop5:Verb Id="UnfolvaFiles" Clsid="9CA1CB78-282D-4E44-A06B-4CD96342D6EA" /></desktop5:ItemType>
+          <desktop5:ItemType Type="Directory"><desktop5:Verb Id="UnfolvaFolders" Clsid="9CA1CB78-282D-4E44-A06B-4CD96342D6EA" /></desktop5:ItemType>
+        </desktop4:FileExplorerContextMenus></desktop4:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities><rescap:Capability Name="runFullTrust" /><rescap:Capability Name="unvirtualizedResources" /></Capabilities>
+</Package>
