@@ -31,7 +31,7 @@
     <ComboBox x:Name="Sort" Grid.Column="1" Width="118" VerticalAlignment="Top" ToolTip="排序" AutomationProperties.Name="排序"/>
    </Grid>
    <Border Grid.Row="3" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Border}" BorderThickness="1" CornerRadius="10" ClipToBounds="True">
-    <Grid><DataGrid x:Name="Files" AutoGenerateColumns="False"><DataGrid.Columns>
+    <Grid><DataGrid x:Name="Files" AutoGenerateColumns="False" CanUserSortColumns="False"><DataGrid.Columns>
      <DataGridTemplateColumn x:Name="NameColumn" Header="名称" Width="*" MinWidth="140" SortMemberPath="Name"><DataGridTemplateColumn.CellTemplate><DataTemplate><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="{Binding Glyph}" FontFamily="Segoe MDL2 Assets" Foreground="{DynamicResource AccentText}" FontSize="16" VerticalAlignment="Center"/><TextBlock Text="{Binding Name}" Grid.Column="1" TextTrimming="CharacterEllipsis" ToolTip="{Binding Key}" VerticalAlignment="Center"/></Grid></DataTemplate></DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn>
      <DataGridTextColumn Header="大小" Binding="{Binding Size}" Width="90" MinWidth="90" SortMemberPath="Bytes"/><DataGridTextColumn Header="类型" Binding="{Binding Type}" Width="90" MinWidth="90"/><DataGridTextColumn x:Name="ModifiedColumn" Header="修改时间" Binding="{Binding Modified}" Width="144" MinWidth="144"/>
     </DataGrid.Columns></DataGrid>

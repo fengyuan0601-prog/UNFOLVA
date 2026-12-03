@@ -14,6 +14,9 @@ public static class Program
     [STAThread]
     public static void Main()
     {
+        // Connect to a launching Explorer process before loading user settings
+        // or constructing WPF controls. Explorer bounds its wait for the pipe.
+        var startupCommand = MainWindow.ReadStartupCommandAsync(Environment.GetCommandLineArgs().Skip(1).ToArray());
         var application = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
         application.DispatcherUnhandledException += (_, e) =>
         {
@@ -24,7 +27,8 @@ public static class Program
             }
             catch { }
         };
-        application.Run(new MainWindow());
+        _ = Task.Run(() => TaskRecovery.RecoverPending(WorkerClient.TemporaryRoot));
+        application.Run(new MainWindow(AppStorage.Load(), startupCommand));
     }
 }
 

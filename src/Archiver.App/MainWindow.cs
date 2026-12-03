@@ -4,7 +4,6 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
-using System.Reflection;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
@@ -49,20 +48,26 @@ public sealed partial class MainWindow : Window
     private readonly Queue<(ArchiveRequest Request, TaskRow Row)> queue = new();
     private readonly DispatcherTimer searchTimer = new() { Interval = TimeSpan.FromMilliseconds(180) };
     private ArchiveItem[] entries = [];
+    private readonly Dictionary<(string? Folder, int Id), FileRow> selectedRows = new();
+    private bool restoringRows;
     private string archive = "", folder = "", lastOutput = "";
     private string? password;
     private bool busy, loading, closing, closeReady, changingEncoding, interactionActive;
     private CancellationTokenSource? active;
     private Task activeOperation = Task.CompletedTask;
-    private Preferences preferences = AppStorage.Load();
+    private Preferences preferences;
     private string? archiveStamp;
     private int loadedEncoding;
-    private string[] commandArgs = Environment.GetCommandLineArgs().Skip(1).ToArray();
     private int refreshGeneration;
     private static readonly string[] ConflictNames = ["保留两者，自动重命名", "跳过已有文件", "校验完成后覆盖"];
 
-    public MainWindow()
+    public MainWindow() : this(AppStorage.Load()) { }
+
+    internal MainWindow(Preferences preferences) : this(preferences, Task.FromResult(Array.Empty<string>())) { }
+
+    internal MainWindow(Preferences preferences, Task<string[]> startupCommand)
     {
+        this.preferences = preferences;
         InitializeComponent();
         // Size before WPF centres the window so smaller work areas keep the title bar visible.
         var workArea = SystemParameters.WorkArea;
@@ -74,8 +79,7 @@ public sealed partial class MainWindow : Window
         BrandIcon.Source = new BitmapImage(new Uri(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.png")));
         EmptyBrandIcon.Source = BrandIcon.Source;
         var version = typeof(MainWindow).Assembly.GetName().Version;
-        bool candidate = typeof(MainWindow).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Contains("-candidate", StringComparison.Ordinal) == true;
-        VersionText.Text = $"{version?.Major}.{version?.Minor}.{version?.Build} · {(candidate ? "R26 候选" : "R29 个人版")}\nIDEORIN";
+        VersionText.Text = $"{version?.ToString(2)}\nIDEORIN";
         Title = "启匣 UNFOLVA";
         TaskList.ItemsSource = taskRows;
         Sort.ItemsSource = new[] { "名称 ↑", "名称 ↓", "大小 ↓", "时间 ↓" }; Sort.SelectedIndex = 0;
@@ -93,7 +97,8 @@ public sealed partial class MainWindow : Window
         SettingsButton.ToolTip = "设置与关于（Ctrl+,）";
         ExtractButton.Click += async (_, _) => await Guard(() => ExtractDialog());
         TestButton.Click += async (_, _) => await Guard(TestArchive);
-        ClearSelectionButton.Click += (_, _) => Files.UnselectAll();
+        ClearSelectionButton.IsEnabled = false;
+        ClearSelectionButton.Click += (_, _) => ClearSelections();
         UpButton.Click += (_, _) => GoUp();
         CancelButton.Click += (_, _) => { active?.Cancel(); TaskState.Text = "正在取消…"; };
         CancelAllButton.Click += (_, _) => CancelAll();
@@ -111,7 +116,13 @@ public sealed partial class MainWindow : Window
             bool ok = await OpenArchive(archive, password, true);
             if (!ok) RevertEncoding();
         };
-        Files.SelectionChanged += (_, _) => UpdateFooter();
+        Files.SelectionChanged += (_, e) =>
+        {
+            if (restoringRows) return;
+            foreach (FileRow row in e.RemovedItems) selectedRows.Remove(SelectionKey(row));
+            foreach (FileRow row in e.AddedItems) selectedRows[SelectionKey(row)] = row;
+            UpdateFooter();
+        };
         Files.MouseDoubleClick += async (_, e) =>
         {
             if (HasVisibleDialog()) return;
@@ -144,12 +155,12 @@ public sealed partial class MainWindow : Window
             ResponsiveLayout();
             await RefreshFiles();
             await System.Windows.Threading.Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-            await Guard(async () => { if (commandArgs.Length > 0) await HandleCommand(); });
+            await Guard(async () => await HandleCommand(await startupCommand));
         };
     }
     private Task OpenRow(FileRow row)
     {
-        if (row.Folder) { folder = row.Key.TrimEnd('/') + "/"; Search.Text = ""; return RefreshFiles(); }
+        if (row.Folder) { ClearSelections(); folder = row.Key.TrimEnd('/') + "/"; Search.Text = ""; return RefreshFiles(); }
         Info("条目信息", $"{row.Name}\n{row.Size} · {row.Type}\n压缩大小：{Display.Bytes(row.PackedBytes)}（固实包可能不按文件计量）\n修改时间：{row.Modified}\n包内路径：{row.Key}\n加密：{(row.Encrypted ? "是" : "否")}\n\n{(row.Link ? "链接条目不提取。" : "请先解压到明确的目录，再打开或编辑。软件不会执行包内文件。")}");
         return Task.CompletedTask;
     }
@@ -247,7 +258,7 @@ public sealed partial class MainWindow : Window
                 TaskState.Text = result.Code == "cancelled" ? "已取消读取" : "读取未完成"; TaskDetail.Text = result.Message;
                 Footer.Text = TaskState.Text + " · " + result.Message;
                 ExtractButton.IsEnabled = TestButton.IsEnabled = archive.Length > 0; EmptyText.Text = "打开或拖入压缩包";
-                if (result.Code is "password" or "archive")
+                if (result.Code == "password")
                 {
                     secret = AskPassword("输入密码重试", result.Message + "\n\n密码仅用于本次操作，不会保存。请确认密码后重试，或取消返回。");
                     if (secret != null) continue;
@@ -257,11 +268,17 @@ public sealed partial class MainWindow : Window
             }
             archive = result.Path ?? path; password = secret; loadedEncoding = desiredEncoding; entries = result.Items ?? [];
             archiveStamp = result.ArchiveStamp;
+            // A reopened or re-decoded archive supplies a new directory snapshot.
+            ClearSelections();
+            Files.ItemsSource = Array.Empty<FileRow>();
             if (!preserveView) { folder = ""; Search.Text = ""; }
             Heading.Text = Path.GetFileName(archive); Subheading.Text = archive; Subheading.ToolTip = archive;
             Title = Heading.Text + " · 启匣 UNFOLVA";
             TaskState.Text = "准备就绪"; TaskDetail.Text = preserveView ? "目录编码预览已更新。解压将使用当前显示的编码。" : result.Message;
-            ExtractButton.IsEnabled = TestButton.IsEnabled = true; Remember(archive); await RefreshFiles(); return true;
+            Remember(archive);
+            await RefreshFiles();
+            if (!loading && !closing) ExtractButton.IsEnabled = TestButton.IsEnabled = true;
+            return true;
         }
         return false;
     }
@@ -297,29 +314,57 @@ public sealed partial class MainWindow : Window
             }).ToArray();
         });
         if (generation != refreshGeneration || closing) return;
-        Files.ItemsSource = rows;
+        restoringRows = true;
+        try
+        {
+            Files.ItemsSource = rows;
+            foreach (var row in rows)
+            {
+                var key = SelectionKey(row);
+                if (selectedRows.ContainsKey(key))
+                {
+                    Files.SelectedItems.Add(row);
+                    selectedRows[key] = row;
+                }
+            }
+        }
+        finally { restoringRows = false; }
         EmptyPanel.Visibility = rows.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         Files.HeadersVisibility = archive.Length == 0 ? DataGridHeadersVisibility.None : DataGridHeadersVisibility.Column;
         EmptyText.Text = archive.Length == 0 ? "把压缩包拖到这里" : query.Length > 0 ? "没有找到匹配的文件" : "这个目录是空的";
         EmptyHint.Text = archive.Length == 0 ? "ZIP · 7z · RAR · GZip · TAR 系列" : query.Length > 0 ? "试试其他名称，或清空搜索后查看全部文件。" : "可以返回上层，查看压缩包中的其他内容。";
         EmptyOpenButton.Visibility = archive.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-        PathText.Text = folder.Length == 0 ? "压缩包根目录" : folder; PathText.ToolTip = PathText.Text; UpButton.IsEnabled = folder.Length > 0; UpdateFooter();
+        PathText.Text = query.Length > 0 ? "在整个压缩包中搜索" : folder.Length == 0 ? "压缩包根目录" : folder;
+        PathText.ToolTip = PathText.Text; UpButton.IsEnabled = folder.Length > 0; UpdateFooter();
     }
     private static FileRow Row(ArchiveItem item, string name) => new() { Key = item.Key.TrimEnd('/'), Id = item.Id, Folder = item.Directory, Name = name, Size = item.SizeText, Type = item.TypeText, Modified = item.ModifiedText, Bytes = item.Size, PackedBytes = item.PackedSize, Encrypted = item.Encrypted, Link = item.Link };
-    private void GoUp() { string f = folder.TrimEnd('/'); int at = f.LastIndexOf('/'); folder = at >= 0 ? f[..(at + 1)] : ""; _ = RefreshFiles(); }
+    private void GoUp() { ClearSelections(); string f = folder.TrimEnd('/'); int at = f.LastIndexOf('/'); folder = at >= 0 ? f[..(at + 1)] : ""; _ = RefreshFiles(); }
+    private static (string? Folder, int Id) SelectionKey(FileRow row) =>
+        row.Folder ? (row.Key, -1) : (null, row.Id);
+
+    private void ClearSelections()
+    {
+        selectedRows.Clear();
+        Files.UnselectAll();
+        UpdateFooter();
+    }
+
     private void UpdateFooter()
     {
+        ClearSelectionButton.IsEnabled = selectedRows.Count > 0;
         if (archive.Length == 0) return;
-        var selected = Files.SelectedItems.Cast<FileRow>().ToArray();
-        decimal bytes = selected.Length == 0 ? entries.Sum(x => (decimal)Math.Max(0, x.Size)) : selected.Sum(x => (decimal)Math.Max(0, x.Bytes));
+        var selected = selectedRows.Values;
+        decimal bytes = selected.Count == 0 ? entries.Sum(x => (decimal)Math.Max(0, x.Size)) : selected.Sum(x => (decimal)Math.Max(0, x.Bytes));
         string size = bytes > long.MaxValue ? "> 8 EB" : Display.Bytes((long)bytes);
-        Footer.Text = selected.Length == 0 ? $"{entries.Length:N0} 个条目 · {size} · 原压缩包保留"
-            : selected.Any(row => row.Folder) ? $"已选 {selected.Length:N0} 项 · 提取时包含所选文件夹的全部子项"
-            : $"已选 {selected.Length:N0} 项 · {size}";
+        int hidden = selected.Count - Files.SelectedItems.Count;
+        string detail = selected.Any(row => row.Folder) ? "包含所选文件夹的子项" : size;
+        Footer.Text = selected.Count == 0 ? $"{entries.Length:N0} 个条目 · {size} · 原压缩包保留"
+            : hidden == 0 ? $"已选 {selected.Count:N0} 项 · {detail}"
+            : $"已选 {selected.Count:N0} 项 · {hidden:N0} 项在当前视图之外 · {detail}";
     }
     private int[]? SelectedIds()
     {
-        var selected = Files.SelectedItems.Cast<FileRow>().ToArray(); if (selected.Length == 0) return null;
+        var selected = selectedRows.Values; if (selected.Count == 0) return null;
         var ids = selected.Where(x => !x.Folder).Select(x => x.Id).ToHashSet(); var folders = selected.Where(x => x.Folder).Select(x => x.Key.TrimEnd('/')).ToArray();
         return entries.Where(x => ids.Contains(x.Id) || folders.Any(f => x.Key.TrimEnd('/') == f || x.Key.StartsWith(f + "/", StringComparison.Ordinal))).Select(x => x.Id).ToArray();
     }
@@ -340,7 +385,11 @@ public sealed partial class MainWindow : Window
     private Task ExtractDialog(bool askDestination = false)
     {
         if (archive.Length == 0) return Task.CompletedTask;
-        var selected = SelectedIds(); var dialog = new AppDialog(this, "解压文件", "开始解压");
+        var selected = SelectedIds();
+        int hidden = selectedRows.Count - Files.SelectedItems.Count;
+        var action = selected is null ? $"解压全部 {entries.Length:N0} 项" : $"解压所选 {selected.Length:N0} 项";
+        var dialog = new AppDialog(this, "解压文件", action);
+        if (hidden > 0) dialog.Note($"本次范围包含 {hidden:N0} 个在当前视图之外的所选项目。");
         var destination = AddFolder(dialog, "解压到", DefaultDestination(archive));
         var conflict = AppDialog.Choices(ConflictNames, preferences.Conflict); dialog.Field("遇到同名文件（应用于本次任务）", conflict);
         var secret = new PasswordBox { Password = password ?? "" }; dialog.Field("密码（不保存）", secret);
@@ -408,6 +457,7 @@ public sealed partial class MainWindow : Window
         dialog.Field("格式", format);
         var level = AppDialog.Choices(["快速（1）", "标准（5）", "高压缩（9）"], 1); dialog.Field("压缩档位", level);
         var secret = new PasswordBox(); dialog.Field("密码（可留空）", secret);
+        var confirmation = new PasswordBox(); dialog.Field("再次输入密码", confirmation);
         var headers = new CheckBox { Content = "加密 7z 文件名", IsChecked = true, IsEnabled = false }; dialog.Add(headers);
         void SelectArchiveName()
         {
@@ -422,11 +472,13 @@ public sealed partial class MainWindow : Window
         {
             if (!ValidDestination(destination.Text)) return dialog.Error("请输入完整的目标文件路径。", destination);
             if (File.Exists(destination.Text) || Directory.Exists(destination.Text)) return dialog.Error("目标已存在，请使用新的压缩包名称。", destination);
+            if (secret.Password != confirmation.Password)
+                return dialog.Error("两次输入的密码不一致。", confirmation);
             if (format.SelectedIndex == 0 && secret.Password.Length > 0 && (secret.Password.Length > 99 || secret.Password.Any(c => c is < ' ' or > '~'))) { return dialog.Error("ZIP 密码需为 1–99 位可打印 ASCII；中文或 emoji 请选 7z。", secret); }
             return true;
         };
         if (dialog.ShowDialog() == true) Enqueue(new() { Operation = "create", Sources = sources, Destination = destination.Text, Format = format.SelectedIndex == 1 ? "7z" : "zip", Level = level.SelectedIndex switch { 0 => 1, 2 => 9, _ => 5 }, Password = secret.Password, EncryptHeaders = headers.IsChecked == true, MaxBytes = preferences.MaxGiB * 1024L * 1024 * 1024, MaxEntries = preferences.MaxEntries });
-        secret.Clear(); return Task.CompletedTask;
+        secret.Clear(); confirmation.Clear(); return Task.CompletedTask;
     }
     private void Enqueue(ArchiveRequest request, bool start = true)
     {
@@ -466,7 +518,7 @@ public sealed partial class MainWindow : Window
                         string? output = Directory.Exists(result.Path) ? result.Path : Path.GetDirectoryName(result.Path);
                         if (output != null && Directory.Exists(output)) { lastOutput = output; OutputButton.IsEnabled = true; }
                     }
-                    if (!closing && !result.Success && result.Code is "password" or "archive" && request.Operation is "extract" or "test")
+                    if (!closing && !result.Success && result.Code == "password" && request.Operation is "extract" or "test")
                     {
                         string? retry = AskPassword("当前任务需要重试", row.Title + "\n" + result.Message + "\n已完成条目会保留；重试沿用本次冲突策略。");
                         if (retry != null) { request = request with { Password = retry }; continue; }
@@ -660,7 +712,7 @@ public sealed partial class MainWindow : Window
         dialog.Loaded += async (_, _) => await IdentityAction("Status");
         dialog.Note("Windows 11 个人版可使用未签名身份包；启用时 Windows 会要求管理员确认，系统管理包的存储位置。不会添加证书或关闭安全功能。传统菜单开关不代表新菜单已注册。");
         dialog.Page("关于");
-        dialog.Note($"启匣 UNFOLVA · R29 个人版 · IDEORIN\n本地处理 · 免费 · 无广告 · 无账号\n自有源码 MIT · 图标 CC0\n第三方许可与发行状态见随包许可审计。\n设置目录：{AppStorage.Path}");
+        dialog.Note($"启匣 UNFOLVA · R30 审计修订 · IDEORIN\n本地处理 · 免费 · 无广告 · 无账号\n自有源码 MIT · 图标 CC0\n第三方许可与发行状态见随包许可审计。\n设置目录：{AppStorage.Path}");
         if (AppStorage.StorageStatus != null) dialog.Note(AppStorage.StorageStatus);
         dialog.Validate = () =>
         {
@@ -702,7 +754,7 @@ public sealed partial class MainWindow : Window
     {
         if (Directory.Exists(path)) Process.Start(new ProcessStartInfo("explorer.exe") { UseShellExecute = false, ArgumentList = { path } });
     }
-    private async Task HandleCommand()
+    internal static async Task<string[]> ReadStartupCommandAsync(string[] commandArgs)
     {
         if (commandArgs.Length == 2 && commandArgs[0] == "--shell-pipe" && Guid.TryParse(commandArgs[1], out var id))
         {
@@ -712,10 +764,10 @@ public sealed partial class MainWindow : Window
             try
             {
                 using var connectTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-                await pipe.ConnectAsync(connectTimeout.Token);
+                await pipe.ConnectAsync(connectTimeout.Token).ConfigureAwait(false);
                 using var readTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
                 using var content = new MemoryStream(); byte[] buffer = new byte[16 * 1024]; int count;
-                while ((count = await pipe.ReadAsync(buffer, readTimeout.Token)) > 0)
+                while ((count = await pipe.ReadAsync(buffer, readTimeout.Token).ConfigureAwait(false)) > 0)
                 {
                     if (content.Length + count > 32 * 1024 * 1024) throw new IOException("右键请求大小异常。");
                     content.Write(buffer, 0, count);
@@ -727,6 +779,11 @@ public sealed partial class MainWindow : Window
         }
         else if (commandArgs.FirstOrDefault() is "--shell-request" or "--shell-pipe")
             throw new ArchiveProblem("shell-request", "右键请求版本或标识无效。请使用当前安装的资源管理器菜单。");
+        return commandArgs;
+    }
+
+    private async Task HandleCommand(string[] commandArgs)
+    {
         if (commandArgs.Length == 0) return;
         string mode = commandArgs[0];
         string[] paths = mode.StartsWith("--", StringComparison.Ordinal) ? commandArgs.Skip(1).ToArray() : commandArgs;

@@ -99,6 +99,6 @@ try {
     Copy-Item -LiteralPath 'scripts\Start-Unfolva.ps1','scripts\Uninstall-Unfolva.ps1' -Destination $releasePath
     if ($Deployment -eq 'FrameworkDependent' -and (Test-Path -LiteralPath (Join-Path $releasePath 'coreclr.dll'))) { throw 'Framework-dependent payload accidentally includes runtime binaries.' }
     if (Get-ChildItem -LiteralPath $releasePath -Filter 'Microsoft.UI*.dll') { throw 'Removed WinUI files remain in this payload.' }
-    @{ version='1.0.0'; edition='Personal'; revision='R29'; repairRevision='security-maintenance'; packagingRevision='r29-maintenance'; releaseChannel='personal-unsigned'; acceptance='Exact installer, source and runtime acceptance is recorded in the matching delivery report; see docs/PERSONAL-R29.md'; deployment=$Deployment; identityKind=$identityKind; builtAt=(Get-Date).ToString('o'); isFormalRelease=$false; publicDistributionApproved=$false } | ConvertTo-Json | Set-Content (Join-Path $releasePath 'build-info.json') -Encoding utf8
+    @{ version='1.0.0'; displayVersion='1.0'; edition='Personal'; revision='R30'; repairRevision='shell-startup'; packagingRevision='r30-v1.0-closeout'; releaseChannel='personal-unsigned'; acceptance='Version 1.0 personal release candidate. See docs/R30-SEAL.md.'; deployment=$Deployment; identityKind=$identityKind; builtAt=(Get-Date).ToString('o'); isFormalRelease=$false; publicDistributionApproved=$false } | ConvertTo-Json | Set-Content (Join-Path $releasePath 'build-info.json') -Encoding utf8
     Write-Output "Build complete: $releasePath"
 } finally { Pop-Location }

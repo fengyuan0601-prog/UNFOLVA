@@ -20,9 +20,14 @@ if($build.PSObject.Properties.Name -contains 'packagingRevision'){
  $knownPackaging = $build.packagingRevision -eq 'installer-fix1' -or
   ($build.packagingRevision -eq 'r27-closeout' -and $build.revision -eq 'R27' -and !$candidateBuild) -or
   ($build.packagingRevision -eq 'r28-maintenance' -and $build.revision -eq 'R28' -and !$candidateBuild) -or
-  ($build.packagingRevision -eq 'r29-maintenance' -and $build.revision -eq 'R29' -and !$candidateBuild)
+  ($build.packagingRevision -eq 'r29-maintenance' -and $build.revision -eq 'R29' -and !$candidateBuild) -or
+  ($build.packagingRevision -in @('r30-audit-fixes','r30-seal-recovery') -and $build.revision -eq 'R30' -and !$candidateBuild) -or
+  ($build.packagingRevision -in @('r30-v1.0','r30-v1.0-shell-startup','r30-v1.0-closeout') -and $build.displayVersion -eq '1.0' -and $build.revision -eq 'R30' -and !$candidateBuild)
  if(!$knownPackaging -or (!$candidateBuild -and $build.releaseChannel -ne 'personal-unsigned')){throw 'Unrecognized packaging revision.'}
  if($candidateBuild){$releaseLabel='R26 修订1 个人候选版'}
+ if($build.revision -eq 'R30'){$releaseLabel='R30 审计修订版'}
+ if($build.packagingRevision -eq 'r30-seal-recovery'){$releaseLabel='R30 个人封版候选'}
+ if($build.packagingRevision -in @('r30-v1.0','r30-v1.0-shell-startup','r30-v1.0-closeout')){$releaseLabel='个人版'}
 }
 $runtime=Get-Content -LiteralPath (Join-Path $payload 'Ideorin.Archiver.runtimeconfig.json') -Raw|ConvertFrom-Json
 $requireDesktop=if($runtime.runtimeOptions.frameworks -or $runtime.runtimeOptions.framework){1}else{0}

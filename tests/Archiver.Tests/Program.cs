@@ -6,10 +6,15 @@ using System.Text;
 using System.Text.Json;
 using Ideorin.Archiver.Core;
 
+if (args.Length == 2 && args[0] == "--recovery-only") return RecoveryChecks.Run(args[1]);
+if (args.Length == 4 && args[0] == "--recovery-child") return RecoveryChecks.RunChild(args[1], args[2], args[3]);
+
 string project = Path.GetFullPath(args.Length > 0 ? args[0] : Environment.CurrentDirectory);
 string testRoot = Path.Combine(@"E:\Codex\Temp\Archiver", "tests-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"));
 Directory.CreateDirectory(testRoot);
-Environment.SetEnvironmentVariable("TEMP", @"E:\Codex\Temp");
+Environment.SetEnvironmentVariable("TEMP", testRoot);
+Environment.SetEnvironmentVariable("TMP", testRoot);
+string recoveryRoot = Path.Combine(testRoot, "Unfolva-Recovery");
 var engine = new ArchiveEngine(Path.Combine(project, "third_party", "engine", "7za.exe"));
 var results = new List<object>(); int failed = 0;
 var metrics = new Dictionary<string, long>();
@@ -352,7 +357,7 @@ Case("Creation snapshot remains read-locked through engine completion", () =>
     Good(Run(new() { Operation = "create", Sources = [source], Destination = target }, update =>
     {
         if (!update.Message.StartsWith("正在压缩；")) return;
-        string snapshot = Directory.GetFiles(area, "selected.txt", SearchOption.AllDirectories).Single(p => p != source);
+        string snapshot = Directory.GetFiles(recoveryRoot, "selected.txt", SearchOption.AllDirectories).Single();
         try { File.WriteAllText(snapshot, "unexpected replacement"); }
         catch (IOException) { protectedSnapshot = true; }
         catch (UnauthorizedAccessException) { protectedSnapshot = true; }
@@ -369,7 +374,7 @@ Case("Created archive must match source manifest before commit", () =>
     var result = Run(new() { Operation = "create", Sources = [source], Destination = target }, update =>
     {
         if (update.Message != "正在校验生成的压缩包") return;
-        string temporary = Directory.GetFiles(area, ".ideorin-*.partial").Single();
+        string temporary = Directory.GetFiles(recoveryRoot, "encoded.zip", SearchOption.AllDirectories).Single();
         using var file = File.Create(temporary); using var zip = new ZipArchive(file, ZipArchiveMode.Create);
         using var writer = new StreamWriter(zip.CreateEntry("selected.txt").Open()); writer.Write("different payload");
     });
@@ -408,15 +413,13 @@ Case("Creation cleanup failure still releases snapshot directory handles", () =>
     {
         var result = Run(new() { Operation = "create", Sources = [source], Destination = Path.Combine(area, "result.zip") }, update =>
         {
-            if (update.Message == "正在校验生成的压缩包") held = new FileStream(Directory.GetFiles(area, ".ideorin-*.partial").Single(), FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (update.Message == "正在校验生成的压缩包") held = new FileStream(Directory.GetFiles(recoveryRoot, "encoded.zip", SearchOption.AllDirectories).Single(), FileMode.Open, FileAccess.Read, FileShare.Read);
         });
         Assert(!result.Success, "held temporary archive should prevent commit");
     }
     finally { held?.Dispose(); }
-    string snapshot = Directory.GetDirectories(area, ".ideorin-input-*").Single(), moved = snapshot + "-released";
-    Assert(Path.GetFullPath(snapshot).StartsWith(Path.GetFullPath(area) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) && Path.GetFullPath(moved).StartsWith(Path.GetFullPath(area) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase), "test move escaped workspace");
-    Directory.Move(snapshot, moved);
-    Assert(!Directory.GetFiles(moved, ".unfolva-guard-*", SearchOption.AllDirectories).Any(), "guard handle leaked");
+    Assert(TaskRecovery.RecoverPending(testRoot) == 0, "task was not recoverable after the held archive closed");
+    Assert(!Directory.GetDirectories(recoveryRoot, "work-*", SearchOption.AllDirectories).Any(), "snapshot or guard handle leaked");
 });
 Case("No-RAR engine binary format inventory", () =>
 {

@@ -29,7 +29,9 @@ internal sealed class ArchiveSource : IDisposable
         DecodedStream = decodedStream; TarEntries = tarEntries; parts = [(originalPath, original)];
     }
 
-    public IArchive OpenArchive(ReaderOptions options, CancellationToken cancellation)
+    private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
+
+    public IArchive OpenArchive(ReaderOptions options, bool autoZipEncoding, CancellationToken cancellation)
     {
         if (DecodedStream is not null) return ArchiveFactory.OpenArchive(DecodedStream, options);
         var first = new FileInfo(parts[0].Path);
@@ -37,6 +39,26 @@ internal sealed class ArchiveSource : IDisposable
         input.Position = 0;
         var factory = ArchiveFactory.FindFactory<IArchiveFactory>(input);
         input.Position = 0;
+        if (autoZipEncoding && factory.KnownArchiveType == ArchiveType.Zip)
+        {
+            int ansi = System.Globalization.CultureInfo.CurrentCulture.TextInfo.ANSICodePage;
+            var local = ansi is 932 or 936 or 949 or 950
+                ? Encoding.GetEncoding(ansi == 936 ? 54936 : ansi, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback)
+                : null;
+            var fallback = options.ArchiveEncoding.Default;
+            options.ArchiveEncoding.CustomDecoder = (buffer, index, length, kind) =>
+            {
+                if (kind != EncodingType.Default) return options.ArchiveEncoding.UTF8.GetString(buffer, index, length);
+                try { return StrictUtf8.GetString(buffer, index, length); }
+                catch (DecoderFallbackException) { }
+                if (local != null)
+                {
+                    try { return local.GetString(buffer, index, length); }
+                    catch (DecoderFallbackException) { }
+                }
+                return fallback.GetString(buffer, index, length);
+            };
+        }
 
         if (factory is IMultiArchiveFactory multi)
         {
@@ -90,11 +112,10 @@ internal sealed class ArchiveSource : IDisposable
     }
 
     public static ArchiveSource Open(string source, long maxBytes, int maxEntries, string enginePath,
-        Action<WorkerEvent> emit, CancellationToken cancellation)
+        Action<WorkerEvent> emit, CancellationToken cancellation, TaskRecovery recovery)
     {
         cancellation.ThrowIfCancellationRequested();
-        string directory = System.IO.Path.Combine(Environment.GetEnvironmentVariable("TEMP") ?? System.IO.Path.GetTempPath(), "Unfolva-Outer");
-        var guard = new SafeOutput(directory);
+        var guard = new SafeOutput(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "Unfolva-Outer"));
         FileStream? input = null, output = null;
         string? temp = null;
         try
@@ -110,10 +131,12 @@ internal sealed class ArchiveSource : IDisposable
         if (codec == null) return new(source, guard, source, input);
         input.Position = 0;
         bool singleFile = codec == "gzip" && !ArchiveFormats.IsGzipTar(source);
-        temp = System.IO.Path.Combine(directory, Guid.NewGuid().ToString("N") + ".decoded");
+        using var scratch = new SafeOutput(recovery.Workspace);
+        temp = System.IO.Path.Combine(scratch.Root, Guid.NewGuid().ToString("N") + ".decoded");
             long count;
             int? tarEntries = null;
-            output = guard.CreateTemporaryFile(temp);
+            output = scratch.CreateTemporaryFile(temp);
+            recovery.TrackFile(temp, output);
             {
                 long previous = 0;
                 void Copy(Stream decoded)
@@ -154,7 +177,7 @@ internal sealed class ArchiveSource : IDisposable
             // Keep validated bytes and the original package pinned through extraction, including overwrite conflicts.
             return new(temp, guard, source, input, entry, requiresTar: !singleFile, output, tarEntries);
         }
-        catch { try { output?.Dispose(); input?.Dispose(); if (temp != null && File.Exists(temp)) File.Delete(temp); } finally { guard.Dispose(); } throw; }
+        catch { try { output?.Dispose(); input?.Dispose(); } finally { guard.Dispose(); } throw; }
     }
 
     public IEnumerable<(IEntry Entry, Action<Stream> Write)> SingleOperation(IProgress<ProgressReport> progress, CancellationToken cancellation)
@@ -226,7 +249,7 @@ internal sealed class ArchiveSource : IDisposable
 
     public void Dispose()
     {
-        try { DecodedStream?.Dispose(); if (DecodedStream != null && File.Exists(Path)) File.Delete(Path); }
+        try { DecodedStream?.Dispose(); }
         finally { foreach (var part in parts) part.Stream.Dispose(); guard.Dispose(); }
     }
 

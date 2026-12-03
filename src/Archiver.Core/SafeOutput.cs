@@ -20,13 +20,15 @@ public sealed class SafeOutput : IDisposable
     private readonly Dictionary<string, Pin> held = new(StringComparer.OrdinalIgnoreCase);
     public string Root { get; }
     public IEnumerable<string> GuardPaths => held.Values.Select(pin => pin.GuardPath).OfType<string>();
-    public SafeOutput(string root)
+    public SafeOutput(string root) : this(root, true) { }
+    private SafeOutput(string root, bool create)
     {
         Root = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
-        if (Root.Length < 3 || Root.StartsWith(@"\\")) throw new ArchiveProblem("unsafe-path", "开发版只接受本地磁盘中的明确输出文件夹。");
-        try { PinDirectory(Root); }
+        if (Root.Length < 3 || Root.StartsWith(@"\\")) throw new ArchiveProblem("unsafe-path", "请选择本地磁盘中的输出文件夹。");
+        try { PinDirectory(Root, create); }
         catch { Dispose(); throw; }
     }
+    internal static SafeOutput ExistingDirectory(string root) => new(root, false);
     public static string Normalize(string key)
     {
         key = key.Replace('\\', '/').TrimEnd('/');
@@ -135,6 +137,77 @@ public sealed class SafeOutput : IDisposable
             throw NativeError(Marshal.GetLastWin32Error());
         return FormattableString.Invariant($"{info.VolumeSerial}:{info.IndexHigh}:{info.IndexLow}:{info.SizeHigh}:{info.SizeLow}:{times.Creation}:{times.Write}:{times.Change}");
     }
+
+    internal static string RecoveryIdentity(SafeFileHandle handle)
+    {
+        RejectReparse(handle);
+        if (!GetFileInformationByHandle(handle, out var info)) throw NativeError(Marshal.GetLastWin32Error());
+        if ((info.Attributes & 0x10) == 0 && info.NumberOfLinks != 1)
+            throw new ArchiveProblem("unsafe-link", "临时文件具有其他链接，已保留。");
+        return FormattableString.Invariant($"{info.VolumeSerial}:{info.IndexHigh}:{info.IndexLow}:{info.Creation.dwHighDateTime}:{info.Creation.dwLowDateTime}");
+    }
+
+    internal string CreateRecoveryDirectory(string path)
+    {
+        var parent = Path.GetDirectoryName(path)!;
+        PinDirectory(parent);
+        using var directory = OpenRelative(held[parent].Directory, Path.GetFileName(path), 0x00100081, 1, 2, 0x00200021, 0x10);
+        return RecoveryIdentity(directory);
+    }
+
+    internal FileStream OpenRecoveryLog(string path, bool create)
+    {
+        var parent = Path.GetDirectoryName(path)!;
+        PinDirectory(parent, false);
+        var directory = held[parent].Directory;
+        var handle = OpenRelative(directory, Path.GetFileName(path), 0xC0110080, 0, create ? 2u : 1u, 0x00200060, 0x100);
+        try
+        {
+            ValidateLocation(handle, directory, Path.GetFileName(path));
+            _ = RecoveryIdentity(handle);
+            return new FileStream(handle, FileAccess.ReadWrite);
+        }
+        catch { handle.Dispose(); throw; }
+    }
+
+    internal static void DeleteRecoveryPath(string path, string identity, bool directory, string? encoderName)
+    {
+        try
+        {
+            string parent = Path.GetDirectoryName(path)!;
+            using var scope = ExistingDirectory(parent);
+            var parentHandle = scope.held[parent].Directory;
+            string name = Path.GetFileName(path);
+            // A read pin keeps a private encoder directory stable while its one reserved
+            // output is removed. Other entries are left alone.
+            if (encoderName != null)
+            {
+                using var encoderDirectory = OpenRelative(parentHandle, name, 0x00100081, 1, 1, 0x00200021, 0);
+                ValidateLocation(encoderDirectory, parentHandle, name);
+                if (RecoveryIdentity(encoderDirectory) != identity) return;
+                try
+                {
+                    using var encoded = OpenRelative(encoderDirectory, encoderName, 0x00110080, 0, 1, 0x00200060, 0);
+                    ValidateLocation(encoded, encoderDirectory, encoderName);
+                    _ = RecoveryIdentity(encoded);
+                    MarkForDeletion(encoded);
+                }
+                catch (IOException ex) when (Missing(ex)) { }
+            }
+            using var entry = OpenRelative(parentHandle, name, 0x00110080, 0, 1, directory ? 0x00200021u : 0x00200060u, 0);
+            ValidateLocation(entry, parentHandle, name);
+            if (RecoveryIdentity(entry) == identity) MarkForDeletion(entry);
+        }
+        catch (IOException ex) when (Missing(ex)) { }
+    }
+
+    internal static void MarkForDeletion(SafeFileHandle handle)
+    {
+        int status = NtSetInformationFile(handle, out _, [1], 1, 13);
+        if (status < 0) throw NativeError((int)RtlNtStatusToDosError(status));
+    }
+
+    private static bool Missing(IOException ex) => ex.InnerException is Win32Exception { NativeErrorCode: 2 or 3 };
 
     internal byte[]? ReadZoneIdentifier(string source)
     {

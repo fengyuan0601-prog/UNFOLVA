@@ -8,6 +8,7 @@ namespace Ideorin.Archiver.App;
 
 public static class WorkerClient
 {
+    internal static string TemporaryRoot => Directory.Exists(@"E:\Codex\Temp") ? @"E:\Codex\Temp" : AppStorage.Path;
     public static Task<WorkerEvent> Run(ArchiveRequest request, Action<WorkerEvent> progress, CancellationToken token)
         => Task.Run(() => RunControlled(request, progress, token));
 
@@ -20,7 +21,7 @@ public static class WorkerClient
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
             StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = Encoding.UTF8
         };
-        start.Environment["TEMP"] = Directory.Exists(@"E:\Codex\Temp") ? @"E:\Codex\Temp" : AppStorage.Path;
+        start.Environment["TEMP"] = start.Environment["TMP"] = TemporaryRoot;
         using var job = new NativeJob();
         using var process = Process.Start(start) ?? throw new IOException("无法启动任务进程。");
         job.Attach(process); // The worker waits for stdin; no archive is touched before assignment.

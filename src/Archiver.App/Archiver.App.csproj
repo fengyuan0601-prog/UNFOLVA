@@ -4,7 +4,7 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <AssemblyName>Ideorin.Archiver</AssemblyName>
     <AssemblyTitle>启匣 UNFOLVA</AssemblyTitle>
-    <InformationalVersion>1.0.0-Personal-R29</InformationalVersion>
+    <InformationalVersion>1.0</InformationalVersion>
     <Product>启匣 UNFOLVA</Product>
     <Description>本地压缩与解压工具</Description>
     <UseWPF>true</UseWPF>

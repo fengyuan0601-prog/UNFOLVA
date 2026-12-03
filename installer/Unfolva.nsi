@@ -23,7 +23,9 @@ Unicode true
 !ifndef CANDIDATE_BUILD
 !define CANDIDATE_BUILD 0
 !endif
-Name "启匣 UNFOLVA 1.0 ${RELEASE_LABEL}"
+!define PRODUCT_DISPLAY_VERSION "1.0"
+!define UPGRADE_FILE_TIMEOUT 300000
+Name "启匣 UNFOLVA ${PRODUCT_DISPLAY_VERSION} ${RELEASE_LABEL}"
 ManifestDPIAware true
 SetFont "Microsoft YaHei UI" 10
 BrandingText "UNFOLVA · 本地处理，免费无广告"
@@ -37,6 +39,7 @@ VIProductVersion "1.0.0.0"
 VIAddVersionKey /LANG=2052 "ProductName" "启匣 UNFOLVA"
 VIAddVersionKey /LANG=2052 "FileDescription" "启匣压缩与解压工具 · ${RELEASE_LABEL}安装器"
 VIAddVersionKey /LANG=2052 "FileVersion" "1.0.0"
+VIAddVersionKey /LANG=2052 "ProductVersion" "${PRODUCT_DISPLAY_VERSION}"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "2026 IDEORIN contributors"
 Var PowerShellExe
 Var PreviousInstall
@@ -111,7 +114,7 @@ FunctionEnd
 
 Function .onInstSuccess
  StrCmp $UpgradeCommitted "1" 0 cleanup_done
- nsExec::Exec /TIMEOUT=60000 '"$PowerShellExe" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$TempInstall\InstallerSupport.ps1" -Action CleanupUpgrade -InstallDirectory "$INSTDIR" -StateFile "$StateFile"'
+ nsExec::Exec /TIMEOUT=${UPGRADE_FILE_TIMEOUT} '"$PowerShellExe" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$TempInstall\InstallerSupport.ps1" -Action CleanupUpgrade -InstallDirectory "$INSTDIR" -StateFile "$StateFile"'
  Pop $R8
  StrCmp $R8 "0" cleanup_staging
  DetailPrint "旧版本的临时回滚文件已保留，供后续检查。"
@@ -135,7 +138,7 @@ FunctionEnd
 
 Function InstallerFailure
  StrCmp $UpgradeCommitted "1" rollback_done
- nsExec::Exec /TIMEOUT=60000 '"$PowerShellExe" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$TempInstall\InstallerSupport.ps1" -Action RollbackUpgrade -InstallDirectory "$INSTDIR" -StateFile "$StateFile"'
+ nsExec::Exec /TIMEOUT=${UPGRADE_FILE_TIMEOUT} '"$PowerShellExe" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$TempInstall\InstallerSupport.ps1" -Action RollbackUpgrade -InstallDirectory "$INSTDIR" -StateFile "$StateFile"'
  Pop $R8
  rollback_done:
  FileOpen $R9 "$TempInstall\install-failure.txt" w
@@ -180,13 +183,14 @@ Section "主程序（必选）" Main
  IfFileExists "$INSTDIR\Uninstall.exe" 0 fail
  Delete "$ResultFile"
  ClearErrors
- nsExec::Exec /TIMEOUT=60000 '"$PowerShellExe" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$TempInstall\InstallerSupport.ps1" -Action PrepareUpgrade -InstallDirectory "$INSTDIR" -StateFile "$StateFile" -ResultFile "$ResultFile"'
+ DetailPrint "正在备份旧版本文件，以便安装失败时恢复。"
+ nsExec::Exec /TIMEOUT=${UPGRADE_FILE_TIMEOUT} '"$PowerShellExe" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$TempInstall\InstallerSupport.ps1" -Action PrepareUpgrade -InstallDirectory "$INSTDIR" -StateFile "$StateFile" -ResultFile "$ResultFile"'
  Pop $ResultCode
  IfErrors fail
  StrCmp $ResultCode "0" 0 fail
  Delete "$ResultFile"
  ClearErrors
- nsExec::Exec /TIMEOUT=60000 '"$PowerShellExe" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$TempInstall\InstallerSupport.ps1" -Action VerifyUpgrade -InstallDirectory "$INSTDIR" -StateFile "$StateFile" -ResultFile "$ResultFile"'
+ nsExec::Exec /TIMEOUT=${UPGRADE_FILE_TIMEOUT} '"$PowerShellExe" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$TempInstall\InstallerSupport.ps1" -Action VerifyUpgrade -InstallDirectory "$INSTDIR" -StateFile "$StateFile" -ResultFile "$ResultFile"'
  Pop $ResultCode
  IfErrors fail
  StrCmp $ResultCode "0" 0 fail
@@ -197,8 +201,8 @@ Section "主程序（必选）" Main
  WriteRegStr HKCU "Software\IDEORIN\Unfolva" "InstallDir" "$INSTDIR"
  WriteRegStr HKCU "Software\IDEORIN\Unfolva" "UnfolvaOwner" "$INSTDIR"
  WriteRegStr HKCU "Software\IDEORIN\Unfolva" "Version" "1.0.0"
- WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Unfolva" "DisplayName" "启匣 UNFOLVA 1.0 ${RELEASE_LABEL}"
- WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Unfolva" "DisplayVersion" "1.0.0"
+ WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Unfolva" "DisplayName" "启匣 UNFOLVA ${PRODUCT_DISPLAY_VERSION} ${RELEASE_LABEL}"
+ WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Unfolva" "DisplayVersion" "${PRODUCT_DISPLAY_VERSION}"
  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Unfolva" "Publisher" "IDEORIN"
  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Unfolva" "UnfolvaOwner" "$INSTDIR"
  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Unfolva" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
