@@ -16,7 +16,7 @@ using var cancel = new CancellationTokenSource();
 _ = Task.Run(async () => { try { while (await Console.In.ReadLineAsync() is string command) if (command == "cancel") cancel.Cancel(); cancel.Cancel(); } catch (IOException) { cancel.Cancel(); } });
 var gate = new object();
 void Emit(WorkerEvent e) { lock (gate) { Console.WriteLine(JsonSerializer.Serialize(e, Protocol.Json)); Console.Out.Flush(); } }
-var engine = new ArchiveEngine(Path.Combine(AppContext.BaseDirectory, "engine", "7za.exe"));
+var engine = new ArchiveEngine(Path.Combine(AppContext.BaseDirectory, "engine", "7z.exe"));
 int pending = TaskRecovery.RecoverPending(Path.GetTempPath());
 if (pending > 0) Emit(new() { Message = $"有 {pending} 项临时文件恢复尚待完成，后续会再次检查。" });
 var result = await Task.Run(() => engine.Execute(request, Emit, cancel.Token));

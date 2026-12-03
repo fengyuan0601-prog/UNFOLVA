@@ -1,21 +1,11 @@
-# 启匣 UNFOLVA
+# 启匣 UNFOLVA 1.0 公开版
 
-<img src="assets/unfolva-icons/png/unfolva-128.png" alt="启匣图标" width="88">
+启匣是免费的 Windows 压缩与解压工具，所有压缩与解压操作在本机完成。
 
-启匣是一款 Windows 压缩与解压工具，支持浏览压缩包、搜索和选择条目、解压、校验，以及创建 ZIP 和 7z。文件处理在本机完成，官方版本免费、无广告。
+- **浏览、校验与解压** · ZIP、7z、RAR、TAR、GZip 和 BZip2、XZ、Zstandard 压缩的 TAR。可处理名称符合通行约定的 7z 与 RAR 分卷。
+- **创建** · ZIP 和 7z，支持加密。支持选中解压、批量任务、冲突策略及解压来源标记。
+- **系统集成** · 在“设置与关于 → 系统集成”中选择打开方式和右键菜单。Windows 11 的菜单入口在“显示更多选项”，默认应用在 Windows 设置中确认。
 
-当前公开源码对应启匣 **1.0**（内部修订 R30）。主要更新包括旧中文 ZIP 文件名识别、排序和搜索后保留解压选择、合法 7z 的目录顺序处理、异常退出后的临时文件恢复，以及资源管理器命令接收时机。
+适用 Windows 10/11 x64。请先安装微软提供的 [.NET 10 Desktop Runtime x64](https://dotnet.microsoft.com/download/dotnet/10.0)。公开版有独立的安装路径、设置和 Windows 注册项，可以与启匣个人版并存。
 
-## 源码目录
-
-- `src` 包含应用、压缩核心、工作进程和原生 Shell 组件。
-- `installer` 和 `scripts` 包含安装器、应用身份清单和构建脚本。
-- `tests` 包含回归程序及 Windows 集成测试。
-
-完整重建需要固定的压缩引擎、原生组件工具链及相应许可资料。[构建说明](docs/BUILD.md)
-
-## 许可与发行
-
-自有代码采用 MIT 许可，图标按 CC0 1.0 提供。第三方组件分别适用各自条款。[MIT 许可证](LICENSE) · [图标声明](third_party/licenses/Artwork-CC0.txt) · [第三方软件](THIRD-PARTY-NOTICES.md)
-
-[GitHub Releases](https://github.com/fengyuan0601-prog/UNFOLVA/releases) 提供源码快照。完整个人安装包的公开发行仍需核实部分第三方移植代码的再分发授权。
+[构建公开版](docs/BUILD.md) · [第三方许可和源码](THIRD-PARTY-NOTICES.md) · [MIT 许可](LICENSE)

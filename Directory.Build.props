@@ -9,12 +9,11 @@
     <Copyright>Copyright (C) 2026 IDEORIN contributors</Copyright>
     <Deterministic>true</Deterministic>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
-    <SelfContained>true</SelfContained>
+    <SelfContained>false</SelfContained>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <NuGetAudit>true</NuGetAudit>
   </PropertyGroup>
   <PropertyGroup Condition="'$(SelfContained)' == 'false'">
-    <AppHostDotNetSearch>AppRelative;EnvironmentVariable;Global</AppHostDotNetSearch>
-    <AppHostRelativeDotNet>..\dotnet</AppHostRelativeDotNet>
+    <AppHostDotNetSearch>EnvironmentVariable;Global</AppHostDotNetSearch>
   </PropertyGroup>
 </Project>

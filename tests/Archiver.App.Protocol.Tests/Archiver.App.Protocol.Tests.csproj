@@ -1,9 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk">
- <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
- <ItemGroup Condition="'$(ProductionCorePath)' == ''"><ProjectReference Include="..\..\src\Archiver.Core\Archiver.Core.csproj"/></ItemGroup>
- <ItemGroup Condition="'$(ProductionCorePath)' != ''">
-   <Reference Include="Archiver.Core"><HintPath>$(ProductionCorePath)</HintPath><Private>true</Private></Reference>
-   <Reference Include="SharpCompress"><HintPath>$(ProductionLibraryPath)</HintPath><Private>true</Private></Reference>
- </ItemGroup>
- <ItemGroup><Compile Include="..\..\src\Archiver.App\NativeJob.cs" Link="NativeJob.cs"/><Compile Include="..\..\src\Archiver.App\WorkerClient.cs" Link="WorkerClient.cs"/></ItemGroup>
-</Project>

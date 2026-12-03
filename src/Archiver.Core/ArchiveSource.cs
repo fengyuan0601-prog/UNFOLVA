@@ -2,13 +2,6 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
-using SharpCompress.Archives;
-using SharpCompress.Factories;
-using SharpCompress.Common;
-using SharpCompress.Common.Options;
-using SharpCompress.Compressors;
-using SharpCompress.Compressors.Deflate;
-using SharpCompress.Readers;
 
 namespace Ideorin.Archiver.Core;
 
@@ -16,69 +9,66 @@ namespace Ideorin.Archiver.Core;
 internal sealed class ArchiveSource : IDisposable
 {
     public string Path { get; }
-    public IEntry? SingleFile { get; }
+    public ArchiveItem? SingleFile { get; }
     public bool RequiresTar { get; }
-    public int? TarEntries { get; }
+    public int? TarEntries { get; private set; }
     public FileStream? DecodedStream { get; }
     private readonly SafeOutput guard;
     private readonly List<(string Path, FileStream Stream)> parts;
-    private ArchiveSource(string path, SafeOutput guard, string originalPath, FileStream original, IEntry? singleFile = null,
+    private ArchiveSource(string path, SafeOutput guard, string originalPath, FileStream original, ArchiveItem? singleFile = null,
         bool requiresTar = false, FileStream? decodedStream = null, int? tarEntries = null)
     {
         Path = path; this.guard = guard; SingleFile = singleFile; RequiresTar = requiresTar;
         DecodedStream = decodedStream; TarEntries = tarEntries; parts = [(originalPath, original)];
     }
 
-    private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
-
-    public IArchive OpenArchive(ReaderOptions options, bool autoZipEncoding, CancellationToken cancellation)
+    public NativeArchive OpenArchive(ArchiveRequest request, string engine, CancellationToken cancellation)
     {
-        if (DecodedStream is not null) return ArchiveFactory.OpenArchive(DecodedStream, options);
-        var first = new FileInfo(parts[0].Path);
-        var input = parts[0].Stream;
+        var first = parts[0];
+        Stream input = DecodedStream ?? first.Stream;
+        Span<byte> header = stackalloc byte[8];
         input.Position = 0;
-        var factory = ArchiveFactory.FindFactory<IArchiveFactory>(input);
+        int length = input.ReadAtLeast(header, header.Length, false);
         input.Position = 0;
-        if (autoZipEncoding && factory.KnownArchiveType == ArchiveType.Zip)
+        var format = RequiresTar ? NativeArchive.Format.Tar
+            : length >= 6 && header[..6].SequenceEqual(new byte[] { 0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c }) ? NativeArchive.Format.SevenZip
+            : length == 8 && header.SequenceEqual(new byte[] { 0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00 }) ? NativeArchive.Format.Rar5
+            : length >= 7 && header[..7].SequenceEqual(new byte[] { 0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00 }) ? NativeArchive.Format.Rar
+            : length >= 2 && header[0] == 'P' && header[1] == 'K' ? NativeArchive.Format.Zip
+            : NativeArchive.Format.Tar;
+        if (format == NativeArchive.Format.Tar && !RequiresTar)
+            TarEntries = TarBoundary.Validate(input, request.MaxEntries, cancellation);
+        if (format == NativeArchive.Format.SevenZip && Regex.Match(first.Path, @"^(.*\.7z\.)(0+\d)$", RegexOptions.IgnoreCase) is { Success: true } numeric)
         {
-            int ansi = System.Globalization.CultureInfo.CurrentCulture.TextInfo.ANSICodePage;
-            var local = ansi is 932 or 936 or 949 or 950
-                ? Encoding.GetEncoding(ansi == 936 ? 54936 : ansi, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback)
-                : null;
-            var fallback = options.ArchiveEncoding.Default;
-            options.ArchiveEncoding.CustomDecoder = (buffer, index, length, kind) =>
-            {
-                if (kind != EncodingType.Default) return options.ArchiveEncoding.UTF8.GetString(buffer, index, length);
-                try { return StrictUtf8.GetString(buffer, index, length); }
-                catch (DecoderFallbackException) { }
-                if (local != null)
-                {
-                    try { return local.GetString(buffer, index, length); }
-                    catch (DecoderFallbackException) { }
-                }
-                return fallback.GetString(buffer, index, length);
-            };
-        }
-
-        if (factory is IMultiArchiveFactory multi)
-        {
-            // The generic numeric naming used by SevenZip's file-based factory is not exposed by its GetFilePart.
-            var numeric = factory.KnownArchiveType == ArchiveType.SevenZip ? Regex.Match(first.Name, @"^(.*\.)([0-9]+)$") : Match.Empty;
-            for (int index = 1; ; index++)
+            for (int index = 2; ; index++)
             {
                 cancellation.ThrowIfCancellationRequested();
-                var next = numeric.Success
-                    ? new FileInfo(System.IO.Path.Combine(first.DirectoryName!, numeric.Groups[1].Value +
-                        (index + 1).ToString(System.Globalization.CultureInfo.InvariantCulture).PadLeft(numeric.Groups[2].Length, '0')))
-                    : factory.GetFilePart(index, first);
-                if (next is null || !next.Exists) break;
-                parts.Add((next.FullName, guard.OpenSourceFile(next.FullName)));
+                string next = numeric.Groups[1].Value + index.ToString(new string('0', numeric.Groups[2].Length), System.Globalization.CultureInfo.InvariantCulture);
+                if (!File.Exists(next)) break;
+                parts.Add((next, guard.OpenSourceFile(next)));
             }
-            if (parts.Count > 1) return multi.OpenArchive(parts.Select(p => (Stream)p.Stream).ToArray(), options);
+            if (parts.Count > 1) input = new NumberedVolumeStream(parts.Select(p => p.Stream));
         }
-        return factory.OpenArchive(input, options);
+        string name = System.IO.Path.GetFileName(first.Path);
+        var rarPart = Regex.Match(name, @"^(.*)\.part\d+\.rar$", RegexOptions.IgnoreCase);
+        var rarPattern = new Regex(rarPart.Success
+            ? "^" + Regex.Escape(rarPart.Groups[1].Value) + @"\.part\d+\.rar$"
+            : "^" + Regex.Escape(System.IO.Path.GetFileNameWithoutExtension(name)) + @"\.[r-z]\d{2}$", RegexOptions.IgnoreCase);
+        Stream? OpenVolume(string volume)
+        {
+            if (volume.Length > 255 || volume != System.IO.Path.GetFileName(volume) || !rarPattern.IsMatch(volume))
+                return null;
+            var existing = parts.FindIndex(part => System.IO.Path.GetFileName(part.Path).Equals(volume, StringComparison.OrdinalIgnoreCase));
+            if (existing >= 0) return parts[existing].Stream;
+            string next = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(first.Path)!, volume);
+            if (!File.Exists(next)) return null;
+            var stream = guard.OpenSourceFile(next);
+            parts.Add((next, stream));
+            return stream;
+        }
+        return new NativeArchive(engine, name, format, input, request.Password, request.CodePage, cancellation,
+            format is NativeArchive.Format.Rar or NativeArchive.Format.Rar5 ? OpenVolume : null);
     }
-
     public string GetStamp()
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -158,46 +148,18 @@ internal sealed class ArchiveSource : IDisposable
                     }
                     cancellation.ThrowIfCancellationRequested();
                 }
-                if (codec == "gzip")
-                {
-                    ValidateGzipHeader(input, cancellation); input.Position = 0;
-                    using var gzip = new GZipStream(input, CompressionMode.Decompress, new ReaderOptions { LeaveStreamOpen = true });
-                    Copy(gzip);
-                    if (gzip.Position + 8 != input.Length)
-                        throw new ArchiveProblem("integrity", "GZip 尾部不完整，或包含当前不支持的多成员/尾随数据。");
-                    gzip.Dispose();
-                }
-                else DecodeWithEngine(enginePath, codec, source, Copy, cancellation);
+                if (codec == "gzip") ValidateGzipHeader(input, cancellation);
+                DecodeWithEngine(enginePath, codec, source, Copy, cancellation);
                 output.Flush(); count = output.Length;
                 if (!singleFile) { output.Position = 0; tarEntries = TarBoundary.Validate(output, maxEntries, cancellation); }
             }
-            IEntry? entry = singleFile ? new MaterializedFile(ArchiveFormats.GzipOutputName(source), count, input.Length,
-                File.GetLastWriteTime(input.SafeFileHandle)) : null;
+            ArchiveItem? entry = singleFile ? new ArchiveItem(0, ArchiveFormats.GzipOutputName(source), count, input.Length, false, false,
+                File.GetLastWriteTime(input.SafeFileHandle), false) : null;
             output.Position = 0;
             // Keep validated bytes and the original package pinned through extraction, including overwrite conflicts.
             return new(temp, guard, source, input, entry, requiresTar: !singleFile, output, tarEntries);
         }
         catch { try { output?.Dispose(); input?.Dispose(); } finally { guard.Dispose(); } throw; }
-    }
-
-    public IEnumerable<(IEntry Entry, Action<Stream> Write)> SingleOperation(IProgress<ProgressReport> progress, CancellationToken cancellation)
-    {
-        var entry = SingleFile ?? throw new InvalidOperationException();
-        yield return (entry, target =>
-        {
-            var source = DecodedStream!;
-            source.Position = 0;
-            byte[] buffer = new byte[131072]; long total = 0;
-            while (true)
-            {
-                cancellation.ThrowIfCancellationRequested();
-                int read = source.Read(buffer);
-                if (read == 0) break;
-                target.Write(buffer, 0, read); total = checked(total + read);
-                progress.Report(new(entry.Key!, total, entry.Size));
-            }
-            cancellation.ThrowIfCancellationRequested();
-        });
     }
 
     private static void DecodeWithEngine(string engine, string codec, string source, Action<Stream> copy, CancellationToken cancellation)
@@ -253,25 +215,4 @@ internal sealed class ArchiveSource : IDisposable
         finally { foreach (var part in parts) part.Stream.Dispose(); guard.Dispose(); }
     }
 
-    private sealed class MaterializedFile(string key, long size, long packed, DateTime modified) : IEntry
-    {
-        public CompressionType CompressionType => CompressionType.GZip;
-        public DateTime? ArchivedTime => null;
-        public long CompressedSize => packed;
-        public long Crc => 0;
-        public DateTime? CreatedTime => null;
-        public string Key => key;
-        public string? LinkTarget => null;
-        public bool IsDirectory => false;
-        public bool IsEncrypted => false;
-        public bool IsSplitAfter => false;
-        public bool IsSolid => false;
-        public int VolumeIndexFirst => 0;
-        public int VolumeIndexLast => 0;
-        public DateTime? LastAccessedTime => null;
-        public DateTime? LastModifiedTime => modified;
-        public long Size => size;
-        public int? Attrib => null;
-        public IReaderOptions Options { get; } = new ReaderOptions();
-    }
 }

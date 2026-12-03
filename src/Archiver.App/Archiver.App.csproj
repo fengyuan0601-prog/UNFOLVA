@@ -2,15 +2,14 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
-    <AssemblyName>Ideorin.Archiver</AssemblyName>
-    <AssemblyTitle>启匣 UNFOLVA</AssemblyTitle>
+    <AssemblyName>Unfolva.Public</AssemblyName>
+    <AssemblyTitle>启匣 UNFOLVA 公开版</AssemblyTitle>
     <InformationalVersion>1.0</InformationalVersion>
-    <Product>启匣 UNFOLVA</Product>
+    <Product>启匣 UNFOLVA 公开版</Product>
     <Description>本地压缩与解压工具</Description>
     <UseWPF>true</UseWPF>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <ApplicationManifest Condition="'$(UnfolvaIdentityKind)' == 'Personal'">app.personal.manifest</ApplicationManifest>
     <ApplicationIcon>..\..\assets\unfolva-icons\unfolva.ico</ApplicationIcon>
     <StartupObject>Ideorin.Archiver.App.Program</StartupObject>
   </PropertyGroup>

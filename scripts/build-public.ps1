@@ -1,0 +1,54 @@
+param([string]$Work,[string]$Vendor,[string]$Dotnet,[string]$MingwBin,[string]$Nsis)
+$ErrorActionPreference='Stop'
+$root=Split-Path $PSScriptRoot -Parent
+$env:PATH="$MingwBin;$env:PATH"
+$env:TEMP=$env:TMP=$Work
+$env:DOTNET_CLI_HOME=$Work
+$payload=Join-Path $Work ('payload-'+[guid]::NewGuid().ToString('N'))
+$licenses=Join-Path $payload 'licenses'
+$engine=Join-Path $payload 'engine'
+$source=Join-Path $payload 'source'
+$bridge=Join-Path $source 'ArchiveBridge'
+New-Item -ItemType Directory -Force $licenses,$engine,$bridge | Out-Null
+$expected=@{
+    '7z.dll'='500DB9EB17F3C21B729BA41DD02ECFE1823DA05028C7E4BA129084CC74CC364E'
+    '7z.exe'='DC0493429FE28136FCB177A0E77C9875CBB3B0BFF5F2F8EEBA4DF302E98CEF76'
+    '7z2606-src.7z'='E0364D39E8208557D939472C9A12D02ED1C12F45CA402E3B408BCAA63B36DD93'
+}
+foreach ($file in $expected.Keys) {
+    if ((Get-FileHash -LiteralPath "$Vendor\$file").Hash -ne $expected[$file]) { throw "Unexpected upstream checksum: $file" }
+}
+foreach ($project in 'Archiver.Worker','Archiver.App') {
+    & $Dotnet publish "$root\src\$project" -c Release -o $payload --self-contained false -p:RestoreLockedMode=true -p:DebugType=none -p:DebugSymbols=false
+    if ($LASTEXITCODE) { throw "Could not publish $project" }
+}
+& "$root\src\Archiver.SevenZip\build-bridge.ps1" -SourceRoot "$Vendor\7zip-source" -MingwBin $MingwBin -Output "$payload\ArchiveBridge.dll"
+& "$MingwBin\g++.exe" -shared -O2 -std=c++17 -s -static -static-libgcc -static-libstdc++ -municode "$root\src\Archiver.Shell\ShellCommand.cpp" -o "$payload\Unfolva.Public.Shell.dll" -lole32 -lshlwapi -luuid -lshell32 -ladvapi32
+if ($LASTEXITCODE) { throw 'Could not compile the Explorer menu' }
+Copy-Item -LiteralPath "$Vendor\7z.exe","$Vendor\7z.dll" -Destination $engine
+Copy-Item -LiteralPath "$Vendor\7z2606-src.7z" -Destination $source
+Copy-Item -LiteralPath "$root\src\Archiver.SevenZip\ArchiveBridge.cpp","$root\src\Archiver.SevenZip\build-bridge.ps1" -Destination $bridge
+Copy-Item -LiteralPath "$root\LICENSE","$root\THIRD-PARTY-NOTICES.md","$root\README.md" -Destination $payload
+Copy-Item -LiteralPath "$Vendor\License.txt" -Destination "$licenses\7-Zip-26.06.txt"
+Copy-Item -LiteralPath "$Vendor\7zip-source\DOC\copying.txt" -Destination "$licenses\LGPL-2.1.txt"
+Copy-Item -LiteralPath "$Vendor\dotnet-MIT.txt","$Vendor\dotnet-THIRD-PARTY-NOTICES.txt" -Destination $licenses
+Copy-Item -LiteralPath "$root\assets\unfolva-icons\LICENSE-ARTWORK.txt" -Destination "$licenses\CC0-ARTWORK.txt"
+Copy-Item -LiteralPath (Join-Path (Split-Path $Nsis -Parent) 'COPYING') -Destination "$licenses\NSIS-COPYING.txt"
+$mingw=Join-Path (Split-Path $MingwBin -Parent) 'share\licenses'
+Copy-Item -LiteralPath "$mingw\crt\COPYING.MinGW-w64-runtime.txt" -Destination $licenses
+Copy-Item -LiteralPath "$mingw\libwinpthread\COPYING" -Destination "$licenses\winpthreads-COPYING.txt"
+Copy-Item -LiteralPath "$mingw\libgcc\COPYING3" -Destination "$licenses\GCC-GPL-3.txt"
+Copy-Item -LiteralPath "$mingw\libgcc\COPYING.RUNTIME" -Destination "$licenses\GCC-Exception.txt"
+$files=Get-ChildItem $payload -Recurse -File | Sort-Object FullName
+if ($files | Where-Object Name -Match '^(SharpCompress|coreclr|hostfxr|hostpolicy|PresentationNative|wpfgfx|vcruntime140|Microsoft\.Windows)') { throw 'Unexpected bundled component' }
+$files | ForEach-Object { '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName).Hash,[IO.Path]::GetRelativePath($payload,$_.FullName) } |
+    Set-Content -LiteralPath "$Work\payload.sha256" -Encoding ascii
+$deletes=$files | ForEach-Object { 'Delete "$INSTDIR\'+[IO.Path]::GetRelativePath($payload,$_.FullName)+'"' }
+$folders=Get-ChildItem $payload -Recurse -Directory | Sort-Object {$_.FullName.Length} -Descending |
+    ForEach-Object { 'RMDir "$INSTDIR\'+[IO.Path]::GetRelativePath($payload,$_.FullName)+'"' }
+@($deletes)+@($folders) | Set-Content -LiteralPath "$Work\uninstall-files.nsh" -Encoding utf8
+$setup=Join-Path $Work 'Unfolva-1.0-Public-Setup.exe'
+& $Nsis "/DPAYLOAD_DIR=$payload" "/DOUTPUT_FILE=$setup" "/DUNINSTALL_FILES=$Work\uninstall-files.nsh" "$root\installer\Public.nsi"
+if ($LASTEXITCODE) { throw 'Public installer compilation failed' }
+[pscustomobject]@{setup=$setup;payload=$payload;sha256=(Get-FileHash -LiteralPath $setup).Hash} |
+    ConvertTo-Json | Set-Content -LiteralPath "$Work\build.json" -Encoding utf8

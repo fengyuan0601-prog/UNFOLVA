@@ -49,11 +49,14 @@ public static class AppStorage
     {
         get { using var identity = WindowsIdentity.GetCurrent(); return identity.User ?? throw new IOException("无法确认 Windows 用户，设置不会保存。"); }
     }
-    public static string Path => System.IO.Path.Combine(@"E:\CHATGPT\Ideorin.Archiver\UserData", CurrentUser.Value);
+    public static string Path => System.IO.Path.Combine(
+        Directory.Exists(@"E:\CHATGPT") ? @"E:\CHATGPT\Unfolva.Public\UserData"
+            : System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UNFOLVA-Public", "UserData"),
+        CurrentUser.Value);
     public static string? StorageStatus { get; private set; }
     private static SafeOutput OpenPrivateDirectory()
     {
-        if (!Directory.Exists(@"E:\")) throw new IOException("未找到 E: 盘。设置与最近记录不会保存，也不会转存其他磁盘。");
+
         var user = CurrentUser;
         var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
         string path = Path;
@@ -81,7 +84,7 @@ public static class AppStorage
         {
             return WithPreferencesLock((safe, file) => Read(safe, file));
         }
-        catch { StorageStatus = "用户设置无法安全读取，当前使用默认设置。不会迁移其他用户或旧共用的最近记录；请检查 E: 盘与目录权限。"; return new(); }
+        catch { StorageStatus = "用户设置无法安全读取，当前使用默认设置。请检查设置目录权限。"; return new(); }
     }
 
     public static void Save(Preferences preferences) =>
@@ -103,7 +106,7 @@ public static class AppStorage
 
     private static Preferences WithPreferencesLock(Func<SafeOutput, string, Preferences> action)
     {
-        using var mutex = new Mutex(false, @"Global\UNFOLVA-Preferences-" + CurrentUser.Value);
+        using var mutex = new Mutex(false, @"Global\UNFOLVA-Public-Preferences-" + CurrentUser.Value);
         bool acquired;
         try { acquired = mutex.WaitOne(TimeSpan.FromSeconds(3)); }
         catch (AbandonedMutexException) { acquired = true; }

@@ -11,17 +11,17 @@ public sealed record IntegrationState(bool MenuOwned, bool OpenWithOwned, string
 public static class IntegrationManager
 {
     public static readonly string[] Extensions = ArchiveFormats.Extensions;
-    private const string Clsid = "{9CA1CB78-282D-4E44-A06B-4CD96342D6EA}";
-    private const string AppKey = @"Software\Classes\Applications\Ideorin.Archiver.exe";
+    private const string Clsid = "{68BFE7C6-5D93-45DF-9DA9-A294341974B5}";
+    private const string AppKey = @"Software\Classes\Applications\Unfolva.Public.exe";
     private const string ComKey = @"Software\Classes\CLSID\" + Clsid;
-    private const string Capabilities = @"Software\IDEORIN\Unfolva\Capabilities";
-    private const string ProgIdKey = @"Software\Classes\Unfolva.Archive";
-    public const string RegisteredName = "启匣 UNFOLVA";
+    private const string Capabilities = @"Software\IDEORIN\UnfolvaPublic\Capabilities";
+    private const string ProgIdKey = @"Software\Classes\Unfolva.Public.Archive";
+    public const string RegisteredName = "启匣 UNFOLVA 公开版";
     public static string DefaultAppsSettingsUri() => "ms-settings:defaultapps?registeredAppUser=" + Uri.EscapeDataString(RegisteredName);
-    private static readonly string[] MenuKeys = [@"Software\Classes\*\shell\Unfolva", @"Software\Classes\Directory\shell\Unfolva"];
+    private static readonly string[] MenuKeys = [@"Software\Classes\*\shell\UnfolvaPublic", @"Software\Classes\Directory\shell\UnfolvaPublic"];
     private static string InstallPath => Path.GetFullPath(AppContext.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar);
-    private static string Exe => Path.Combine(InstallPath, "Ideorin.Archiver.exe");
-    private static string Dll => Path.Combine(InstallPath, "Unfolva.Shell.dll");
+    private static string Exe => Path.Combine(InstallPath, "Unfolva.Public.exe");
+    private static string Dll => Path.Combine(InstallPath, "Unfolva.Public.Shell.dll");
     private static RegistryKey Hive() => RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64);
     private static bool EqualPath(string? a, string b)
     {
@@ -54,11 +54,11 @@ public static class IntegrationManager
         using var supported = open ? hive.OpenSubKey(AppKey + @"\SupportedTypes") : null;
         return new(menu, open, supported?.GetValueNames().Where(Extensions.Contains).ToArray() ?? Extensions.Where(e => e is not (".001" or ".r00")).ToArray());
     }
-    public static async Task Apply(bool menu, bool openWith, string[] selected)
+    public static void Apply(bool menu, bool openWith, string[] selected)
     {
-        bool hideDuplicate = menu && await IdentityIntegration.HasHealthyPersonalMenu();
+
         selected = selected.Intersect(Extensions, StringComparer.OrdinalIgnoreCase).ToArray();
-        if (menu && !File.Exists(Dll)) throw new InvalidOperationException("当前目录缺少 Unfolva.Shell.dll，无法启用右键菜单。请保留完整发行目录后重试。");
+        if (menu && !File.Exists(Dll)) throw new InvalidOperationException("当前目录缺少 Unfolva.Public.Shell.dll，无法启用右键菜单。请保留完整发行目录后重试。");
         using var hive = Hive();
         // Validate the entire requested write set before changing any owner.
         if (menu) { EnsureAvailable(hive, ComKey); foreach (var key in MenuKeys) EnsureAvailable(hive, key, "Icon"); }
@@ -66,7 +66,7 @@ public static class IntegrationManager
         {
             EnsureAvailable(hive, AppKey); EnsureAvailable(hive, Capabilities); EnsureAvailable(hive, ProgIdKey);
             using var registered = hive.OpenSubKey(@"Software\RegisteredApplications");
-            foreach (string name in new[] { RegisteredName, "UNFOLVA" })
+            foreach (string name in new[] { RegisteredName })
                 if (registered?.GetValue(name) is string value && !string.Equals(value, Capabilities, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("默认应用候选名称已被另一程序占用。原有注册保留，请先检查其他安装。");
         }
@@ -76,8 +76,7 @@ public static class IntegrationManager
             using (var key = hive.CreateSubKey(ComKey + @"\InprocServer32")) { key.SetValue("", Dll); key.SetValue("ThreadingModel", "Apartment"); }
             foreach (var path in MenuKeys)
             {
-                using var key = hive.CreateSubKey(path); key.SetValue("MUIVerb", "启匣 UNFOLVA"); key.SetValue("ExplorerCommandHandler", Clsid); key.SetValue("Icon", Path.Combine(InstallPath, "unfolva.ico")); key.SetValue("SubCommands", ""); key.SetValue("UnfolvaOwner", InstallPath);
-                if (hideDuplicate) key.SetValue("LegacyDisable", ""); else key.DeleteValue("LegacyDisable", false);
+                using var key = hive.CreateSubKey(path); key.SetValue("MUIVerb", "启匣 UNFOLVA 公开版"); key.SetValue("ExplorerCommandHandler", Clsid); key.SetValue("Icon", Path.Combine(InstallPath, "unfolva.ico")); key.SetValue("SubCommands", ""); key.SetValue("UnfolvaOwner", InstallPath);
             }
         }
         else
@@ -87,7 +86,7 @@ public static class IntegrationManager
         }
         if (openWith)
         {
-            using (var key = hive.CreateSubKey(AppKey)) { key.SetValue("FriendlyAppName", "启匣 UNFOLVA"); key.SetValue("UnfolvaOwner", InstallPath); }
+            using (var key = hive.CreateSubKey(AppKey)) { key.SetValue("FriendlyAppName", "启匣 UNFOLVA 公开版"); key.SetValue("UnfolvaOwner", InstallPath); }
             using (var key = hive.CreateSubKey(AppKey + @"\shell\open\command")) key.SetValue("", $"\"{Exe}\" \"%1\"");
             using (var key = hive.CreateSubKey(AppKey + @"\SupportedTypes"))
             {
@@ -98,22 +97,21 @@ public static class IntegrationManager
             using (var key = hive.CreateSubKey(ProgIdKey + @"\shell\open\command")) key.SetValue("", $"\"{Exe}\" \"%1\"");
             using (var key = hive.CreateSubKey(ProgIdKey + @"\DefaultIcon")) key.SetValue("", Path.Combine(InstallPath, "unfolva.ico"));
             using (var key = hive.CreateSubKey(ProgIdKey + @"\Application")) { key.SetValue("ApplicationName", RegisteredName); key.SetValue("ApplicationDescription", "本地压缩与解压工具"); key.SetValue("ApplicationIcon", Path.Combine(InstallPath, "unfolva.ico")); }
-            using (var key = hive.CreateSubKey(Capabilities)) { key.SetValue("ApplicationName", "启匣 UNFOLVA"); key.SetValue("ApplicationDescription", "本地压缩与解压工具"); key.SetValue("ApplicationIcon", Path.Combine(InstallPath, "unfolva.ico")); key.SetValue("UnfolvaOwner", InstallPath); }
+            using (var key = hive.CreateSubKey(Capabilities)) { key.SetValue("ApplicationName", "启匣 UNFOLVA 公开版"); key.SetValue("ApplicationDescription", "本地压缩与解压工具"); key.SetValue("ApplicationIcon", Path.Combine(InstallPath, "unfolva.ico")); key.SetValue("UnfolvaOwner", InstallPath); }
             using (var key = hive.CreateSubKey(Capabilities + @"\FileAssociations"))
             {
                 foreach (var ext in key.GetValueNames().Where(x => !selected.Contains(x, StringComparer.OrdinalIgnoreCase))) key.DeleteValue(ext, false);
-                foreach (var ext in selected) key.SetValue(ext, "Unfolva.Archive");
+                foreach (var ext in selected) key.SetValue(ext, "Unfolva.Public.Archive");
             }
             foreach (var ext in Extensions)
             {
                 string path = @"Software\Classes\" + ext + @"\OpenWithProgids";
-                if (selected.Contains(ext, StringComparer.OrdinalIgnoreCase)) { using var key = hive.CreateSubKey(path); key.SetValue("Unfolva.Archive", ""); }
-                else { using var key = hive.OpenSubKey(path, true); key?.DeleteValue("Unfolva.Archive", false); }
+                if (selected.Contains(ext, StringComparer.OrdinalIgnoreCase)) { using var key = hive.CreateSubKey(path); key.SetValue("Unfolva.Public.Archive", ""); }
+                else { using var key = hive.OpenSubKey(path, true); key?.DeleteValue("Unfolva.Public.Archive", false); }
             }
             using (var key = hive.CreateSubKey(@"Software\RegisteredApplications"))
             {
                 key.SetValue(RegisteredName, Capabilities);
-                if (string.Equals(key.GetValue("UNFOLVA") as string, Capabilities, StringComparison.OrdinalIgnoreCase)) key.DeleteValue("UNFOLVA", false);
             }
         }
         else
@@ -121,14 +119,14 @@ public static class IntegrationManager
             if (Owned(hive, ProgIdKey)) foreach (var ext in Extensions)
             {
                 using var key = hive.OpenSubKey(@"Software\Classes\" + ext + @"\OpenWithProgids", true);
-                key?.DeleteValue("Unfolva.Archive", false);
+                key?.DeleteValue("Unfolva.Public.Archive", false);
             }
             if (Owned(hive, AppKey)) hive.DeleteSubKeyTree(AppKey, false);
             if (Owned(hive, ProgIdKey)) hive.DeleteSubKeyTree(ProgIdKey, false);
             if (Owned(hive, Capabilities))
             {
                 using var registered = hive.OpenSubKey(@"Software\RegisteredApplications", true);
-                foreach (string name in new[] { RegisteredName, "UNFOLVA" })
+                foreach (string name in new[] { RegisteredName })
                     if (string.Equals(registered?.GetValue(name) as string, Capabilities, StringComparison.OrdinalIgnoreCase)) registered!.DeleteValue(name, false);
                 hive.DeleteSubKeyTree(Capabilities, false);
             }

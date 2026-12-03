@@ -1,4 +1,3 @@
 <Solution>
   <Folder Name="/src/"><Project Path="src/Archiver.Core/Archiver.Core.csproj"/><Project Path="src/Archiver.Worker/Archiver.Worker.csproj"/><Project Path="src/Archiver.App/Archiver.App.csproj"/></Folder>
-  <Folder Name="/tests/"><Project Path="tests/Archiver.Tests/Archiver.Tests.csproj"/><Project Path="tests/Archiver.App.Controls.Tests/Archiver.App.Controls.Tests.csproj"/><Project Path="tests/Archiver.GzipHeader.Tests/Archiver.GzipHeader.Tests.csproj"/><Project Path="tests/Archiver.FormatExpansion.Tests/Archiver.FormatExpansion.Tests.csproj"/></Folder>
 </Solution>

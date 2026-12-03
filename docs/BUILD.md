@@ -1,12 +1,11 @@
-# Windows 构建说明
+# 构建启匣 1.0 公开版
 
-本源码快照对应启匣 1.0（内部修订 R30） 的自有代码。构建环境为 Windows x64、PowerShell 7 和 `global.json` 固定的 .NET SDK 10.0.404。原生 Shell 使用 MinGW-w64，身份包使用 Windows SDK MakeAppx，安装器使用 NSIS。
+准备 Windows x64、PowerShell 7、.NET SDK 10.0.404、MinGW-w64 UCRT64 的 GCC 和带 Unicode 构建工具的 NSIS。运行与验收还需要 .NET 10 Desktop Runtime x64。
 
-## 固定输入
+在工作磁盘建立独立供应商目录。从 [7-Zip 26.06 原厂发布](https://github.com/ip7z/7zip/releases/tag/26.06)取 Windows x64 安装器与 7z2606-src.7z。从原厂安装器解出 7z.exe、7z.dll 和 License.txt，将 7z2606-src.7z 解到同目录的 7zip-source 子目录，并保留原始压缩包。构建脚本固定对应二进制和源码的 SHA-256。
 
-1. `src/Archiver.Core` 引用 `third_party/SharpCompress/SharpCompress.Local.csproj`。启匣 1.0 使用的版本为 `0.50.12-unfolva.1`，重建需要准备对应的补丁源码和程序集强名称输入。[SharpCompress 0.50.12](https://github.com/adamhathcock/sharpcompress/tree/0.50.12) · [校验清单](../third_party/SHA256.json)
-2. ZIP 和 7z 创建使用独立的 7-Zip 26.06 Alone 引擎。`scripts/build-engine.ps1` 负责从固定来源编译，主构建使用 `third_party/engine/7za.exe`。[7-Zip 官方源码](https://www.7-zip.org/download.html)
-3. 使用 `scripts/build-shell.ps1` 生成原生组件。需要资源管理器新菜单时，运行 `scripts/build-identity.ps1` 生成与 `installer` 清单相符的身份包，并通过 `PersonalIdentityPackage` 或 `TrustedIdentityPackage` 传入主构建。
-4. 打包还需准备随包的第三方源码归档、许可、署名和运行时资料。[第三方软件](../THIRD-PARTY-NOTICES.md)
+将 .NET 10.0.15 原始 [MIT](https://raw.githubusercontent.com/dotnet/runtime/v10.0.15/LICENSE.TXT) 与 [第三方通知](https://raw.githubusercontent.com/dotnet/runtime/v10.0.15/THIRD-PARTY-NOTICES.TXT)保存为供应商目录下的 dotnet-MIT.txt 和 dotnet-THIRD-PARTY-NOTICES.txt。
 
-准备上述输入后，从仓库根目录运行 `scripts/build.ps1`，按需传入本机 SDK、缓存与新输出目录。使用 `scripts/package.ps1` 封装验收后的载荷。测试默认从当前工作目录定位源码和写入引擎，需外部样本时按相关测试入口传入固定的 `TestArchives` 路径。
+从源码目录运行 scripts/build-public.ps1，参数 Work 指定构建输出目录，Vendor 指定供应商目录，Dotnet 指向 dotnet.exe，MingwBin 指向 GCC 二进制目录，Nsis 指向 makensis.exe。build.json 记录生成的安装包、发布负载及校验值。用于替换库而随包发行的适配层可用 build-bridge.ps1 单独编译。
+
+scripts/test-public-engine.ps1 的 Payload 指向 build.json 中的发布负载，Scratch 指向全新验收目录。可选 Fixtures 指向本地 RAR 和压缩 TAR 测试样本目录。

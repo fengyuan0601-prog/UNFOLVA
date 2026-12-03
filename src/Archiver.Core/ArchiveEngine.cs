@@ -1,17 +1,11 @@
 using System.Diagnostics;
 using System.Text;
 using System.Security.Cryptography;
-using SharpCompress.Archives;
-using SharpCompress.Common;
-using SharpCompress.Readers;
 
 namespace Ideorin.Archiver.Core;
 
 public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnostic = null)
 {
-    private sealed class InlineProgress(Action<ProgressReport> report) : IProgress<ProgressReport>
-    { public void Report(ProgressReport value) => report(value); }
-
     public WorkerEvent Execute(ArchiveRequest request, Action<WorkerEvent> emit, CancellationToken ct)
     {
         int completed = 0, skipped = 0; long bytes = 0;
@@ -24,45 +18,31 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
             if (request.MaxBytes <= 0 || request.MaxEntries <= 0) throw new ArchiveProblem("limit", "安全限额必须大于零。");
             if (request.Operation == "create") return Create(request, emit, ct, recovery);
             var path = VolumeSet.Resolve(request.Archive);
-            long current = 0, lastReport = 0;
-            var progress = new InlineProgress(p =>
-            {
-                ct.ThrowIfCancellationRequested();
-                current = p.BytesTransferred;
-                if (checked(bytes + current) > request.MaxBytes) throw new ArchiveProblem("limit", "实际解压数据已达到本次任务的安全限额。");
-                long now = Environment.TickCount64;
-                if (now - lastReport > 120)
-                {
-                    lastReport = now;
-                    emit(new() { Message = p.EntryPath, Bytes = bytes + current, Completed = completed, Skipped = skipped });
-                }
-            });
-            var options = new ReaderOptions { Password = request.Password, Progress = progress, LeaveStreamOpen = true,
-                ArchiveEncoding = new ArchiveEncoding { Default = Encoding.GetEncoding(request.CodePage ?? 437) } };
             using var source = ArchiveSource.Open(path, request.MaxBytes, request.MaxEntries, enginePath, emit, ct, recovery);
-            using var archive = source.SingleFile != null ? null : source.OpenArchive(options, request.CodePage == null, ct);
+            using var archive = source.SingleFile is null ? source.OpenArchive(request, enginePath, ct) : null;
             string? stamp = request.Operation == "list" || request.ExpectedArchiveStamp != null ? source.GetStamp() : null;
             if (request.ExpectedArchiveStamp != null && !string.Equals(stamp, request.ExpectedArchiveStamp, StringComparison.Ordinal))
                 throw new ArchiveProblem("archive-changed", "压缩包或分卷自浏览后已更改。请重新打开压缩包，核对内容后重试。");
-            if (source.RequiresTar && archive?.Type != ArchiveType.Tar)
-                throw new ArchiveProblem("format", "外层内容不是 TAR；独立 BZip2、XZ、Zstandard 尚未接入。");
-            if (archive != null && archive.Type is not (ArchiveType.Zip or ArchiveType.SevenZip or ArchiveType.Rar or ArchiveType.Tar))
-                throw new ArchiveProblem("format", "此版本支持 ZIP、7z、RAR、TAR、GZip 与已列明的压缩 TAR。");
-            IEnumerable<IEntry> inputEntries = source.SingleFile is { } single ? [single] : archive!.Entries;
-            bool tar = archive?.Type == ArchiveType.Tar;
-            bool IsRoot(ArchiveItem entry) => tar && entry.Directory && !entry.Link && entry.Key is "." or "./";
-            var entries = new List<ArchiveItem>();
-            long declared = 0;
-            foreach (var entry in inputEntries)
-            {
-                ct.ThrowIfCancellationRequested();
-                if (entries.Count >= request.MaxEntries) throw new ArchiveProblem("limit", "压缩包条目数已达到本次安全限额。");
-                entries.Add(new(entries.Count, EntryKey(entry, tar), entry.Size, entry.CompressedSize,
-                    entry.IsDirectory, entry.IsEncrypted, entry.LastModifiedTime, IsLink(entry)));
-                declared = checked(declared + Math.Max(0, entry.Size));
-            }
-            if (source.TarEntries is { } expectedEntries && entries.Count != expectedEntries)
+            int count = archive?.Count ?? 1;
+            if (count > request.MaxEntries) throw new ArchiveProblem("limit", "压缩包条目数超过本次安全限额。");
+            if (source.TarEntries is { } expectedEntries && count != expectedEntries)
                 throw new ArchiveProblem("integrity", "TAR 元数据与实际条目边界不一致。");
+            var entries = new ArchiveItem[count];
+            long declared = 0;
+            for (int id = 0; id < count; ++id)
+            {
+                var item = source.SingleFile ?? archive!.GetItem(id);
+                if (source.TarEntries.HasValue)
+                {
+                    string key = item.Key;
+                    int offset = 0;
+                    while (key.Length - offset > 2 && key.AsSpan(offset).StartsWith("./", StringComparison.Ordinal)) offset += 2;
+                    item = item with { Key = key[offset..] };
+                }
+                entries[id] = item;
+                declared = checked(declared + Math.Max(0, item.Size));
+            }
+            bool IsRoot(ArchiveItem entry) => source.TarEntries.HasValue && entry.Directory && !entry.Link && entry.Key is "." or "./";
             if (request.Operation == "list")
             {
                 var visible = entries.Where(e => !IsRoot(e)).ToArray();
@@ -73,138 +53,114 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
             bool testing = request.Operation == "test";
             string root = testing ? recovery.Workspace : request.Destination;
             var selected = request.Selected?.ToHashSet();
-            if (selected != null && (selected.Count == 0 || selected.Any(i => i < 0 || i >= entries.Count || IsRoot(entries[i]))))
+            if (selected != null && (selected.Count == 0 || selected.Any(i => i < 0 || i >= entries.Length || IsRoot(entries[i]))))
                 throw new ArchiveProblem("selection", "请选择压缩包中的有效条目。");
-            // Independent entries can be read without processing unrelated files.
-            // For solid archives and 7z's sequential reader retain the conservative
-            // whole-archive bound: reaching a selection can consume earlier data.
-            long declaredForOperation = selected != null && archive?.IsSolid != true && archive?.Type != ArchiveType.SevenZip
-                ? entries.Where(e => selected.Contains(e.Id)).Aggregate(0L, (sum, e) => checked(sum + Math.Max(0, e.Size)))
-                : declared;
+            var items = entries.Where(e => !IsRoot(e) && (selected == null || selected.Contains(e.Id))).ToArray();
+            long declaredForOperation = archive?.Solid == true
+                ? declared : items.Aggregate(0L, (sum, e) => checked(sum + Math.Max(0, e.Size)));
             if (declaredForOperation > request.MaxBytes) throw new ArchiveProblem("limit", "声明的解压体积超过本次安全限额，可在解压对话框调整。");
-            // The 7z reader yields directories first, then streams files in database order.
-            // Keep the original archive IDs when mapping the streaming order back to the selection.
-            var orderedEntries = archive?.Type == ArchiveType.SevenZip && entries.Any(e => e.Directory)
-                ? entries.Where(e => e.Directory).Concat(entries.Where(e => !e.Directory)).ToList()
-                : entries;
-            int expectedCount = selected == null ? entries.Count : orderedEntries.FindLastIndex(e => selected.Contains(e.Id)) + 1;
-            // Validate all selected names before creating or replacing any output.
-            foreach (var e in entries.Where(e => !IsRoot(e) && (selected == null || selected.Contains(e.Id))))
+            foreach (var item in items)
             {
-                currentEntry = e.Key;
-                SafeOutput.Normalize(e.Key);
-                if (e.Link) throw new ArchiveProblem("unsafe-link", "压缩包包含链接条目，普通解压不创建链接：" + e.Key);
+                currentEntry = item.Key;
+                SafeOutput.Normalize(item.Key);
+                if (item.Link) throw new ArchiveProblem("unsafe-link", "压缩包包含链接或特殊条目，普通解压拒绝此条目：" + item.Key);
             }
             currentEntry = null;
             byte[]? zoneIdentifier = testing ? null : source.GetZoneIdentifier();
             using var output = new SafeOutput(root);
-            // Patched RAR archive entry streams concatenate bounded ciphertext before
-            // decryption. Solid RAR entries must still be consumed in archive order.
-            bool consumeUnselected = archive?.Type == ArchiveType.Rar && archive.IsSolid;
-            using var reader = archive != null && ((archive.IsSolid && archive.Type != ArchiveType.Rar) || archive.Type == ArchiveType.SevenZip) ? archive.ExtractAllEntries() : null;
-            using var registration = ct.Register(() => reader?.Cancel());
-            int id = -1;
+            foreach (var directory in items.Where(e => e.Directory))
+            {
+                ct.ThrowIfCancellationRequested();
+                currentEntry = directory.Key;
+                if (!testing) output.PinDirectory(output.Resolve(directory.Key));
+                completed++;
+            }
+            currentEntry = null;
+            FileStream? tempStream = null;
+            string? target = null, temp = null;
+            long recoveryOffset = 0, current = 0, lastReport = 0;
+            ArchiveItem active = default!;
+            bool skip = false;
+            void Begin(int id)
+            {
+                active = entries[id];
+                currentEntry = active.Key;
+                current = 0;
+                skip = false;
+                if (testing) return;
+                target = output.Resolve(active.Key);
+                output.PinDirectory(Path.GetDirectoryName(target)!);
+                if (File.Exists(target) || Directory.Exists(target))
+                {
+                    SafeOutput.RejectReparse(target);
+                    if (request.Conflict == ConflictPolicy.Skip) { skip = true; return; }
+                    if (request.Conflict == ConflictPolicy.Rename) target = SafeOutput.Rename(target);
+                    else if (Directory.Exists(target)) throw new IOException("同名目录不能被文件覆盖。");
+                }
+                if (new DriveInfo(Path.GetPathRoot(target)!).AvailableFreeSpace < Math.Max(1_048_576, active.Size))
+                    throw new ArchiveProblem("disk-full", "目标磁盘剩余空间不足。");
+                temp = Path.Combine(Path.GetDirectoryName(target)!, ".ideorin-" + Guid.NewGuid().ToString("N") + ".partial");
+                tempStream = output.CreateTemporaryFile(temp);
+                recoveryOffset = recovery.TrackFile(temp, tempStream);
+            }
+            void Write(ReadOnlySpan<byte> chunk)
+            {
+                ct.ThrowIfCancellationRequested();
+                current = checked(current + chunk.Length);
+                if (active.Size >= 0 && current > active.Size)
+                    throw new ArchiveProblem("integrity", "解压数据超过条目声明的长度。");
+                if (checked(bytes + current) > request.MaxBytes)
+                    throw new ArchiveProblem("limit", "实际解压数据已达到本次任务的安全限额。");
+                tempStream?.Write(chunk);
+                long now = Environment.TickCount64;
+                if (now - lastReport > 120)
+                {
+                    lastReport = now;
+                    emit(new() { Message = active.Key, Bytes = bytes + current, Completed = completed, Skipped = skipped });
+                }
+            }
+            unsafe void WriteNative(nint buffer, int length) => Write(new ReadOnlySpan<byte>((void*)buffer, length));
+            void Finish()
+            {
+                ct.ThrowIfCancellationRequested();
+                if (active.Size >= 0 && current != active.Size) throw new ArchiveProblem("integrity", "解压长度校验失败。");
+                if (tempStream != null)
+                {
+                    tempStream.Flush();
+                    if (zoneIdentifier != null) output.WriteZoneIdentifier(temp!, zoneIdentifier);
+                    if (File.Exists(target)) SafeOutput.RejectReparse(target!);
+                    output.CommitFile(tempStream, temp!, target!, request.Conflict == ConflictPolicy.Overwrite, active.Modified);
+                    recovery.MarkCommitted(recoveryOffset);
+                    tempStream.Dispose();
+                    tempStream = null;
+                }
+                bytes = checked(bytes + current);
+                if (skip) skipped++; else completed++;
+                emit(new() { Message = active.Key, Bytes = bytes, Completed = completed, Skipped = skipped, Path = testing || skip ? null : target });
+                currentEntry = null;
+            }
             try
             {
-                var operations = source.SingleFile != null ? source.SingleOperation(progress, ct) : Operations(archive!, reader, progress);
-                foreach (var operation in operations.Take(selected == null ? expectedCount + 1 : expectedCount))
+                if (archive != null) archive.Extract(items.Where(e => !e.Directory).Select(e => e.Id).ToArray(), Begin, WriteNative, Finish);
+                else
                 {
-                    id++; ct.ThrowIfCancellationRequested();
-                    if (id >= expectedCount)
-                        throw new ArchiveProblem("integrity", "压缩包目录与实际条目不一致。");
-                    var expected = orderedEntries[id];
-                    var e = operation.Entry;
-                    string key = EntryKey(e, tar);
-                    currentEntry = key;
-                    if (key != expected.Key || e.IsDirectory != expected.Directory || e.Size != expected.Size)
-                        throw new ArchiveProblem("integrity", "压缩包目录与实际条目不一致。");
-                    if (IsRoot(expected)) { currentEntry = null; continue; }
-                    if (selected != null && !selected.Contains(expected.Id))
-                    {
-                        if (consumeUnselected && !e.IsDirectory)
-                        {
-                            current = 0; operation.Write(Stream.Null); bytes = checked(bytes + current);
-                        }
-                        currentEntry = null;
-                        continue;
-                    }
-                    string target = output.Resolve(key);
-                    if (IsLink(e)) throw new ArchiveProblem("unsafe-link", "拒绝提取链接条目。");
-                    if (e.IsDirectory) { if (!testing) output.PinDirectory(target); completed++; currentEntry = null; continue; }
-                    if (testing)
-                    {
-                        current = 0; operation.Write(Stream.Null); ct.ThrowIfCancellationRequested();
-                        if (e.Size >= 0 && current != e.Size) throw new ArchiveProblem("integrity", "解压长度校验失败。");
-                        bytes = checked(bytes + current); completed++;
-                        emit(new() { Message = e.Key ?? "", Bytes = bytes, Completed = completed }); currentEntry = null; continue;
-                    }
-                    output.PinDirectory(Path.GetDirectoryName(target)!);
-                    bool exists = File.Exists(target) || Directory.Exists(target);
-                    if (exists)
-                    {
-                        SafeOutput.RejectReparse(target);
-                        if (request.Conflict == ConflictPolicy.Skip)
-                        {
-                            if (consumeUnselected) { current = 0; operation.Write(Stream.Null); bytes = checked(bytes + current); }
-                            skipped++; currentEntry = null; continue;
-                        }
-                        if (request.Conflict == ConflictPolicy.Rename) target = SafeOutput.Rename(target);
-                        else if (Directory.Exists(target)) throw new IOException("同名目录不能被文件覆盖。");
-                    }
-                    string temp = Path.Combine(Path.GetDirectoryName(target)!, ".ideorin-" + Guid.NewGuid().ToString("N") + ".partial");
-                    current = 0;
-                    {
-                        if (new DriveInfo(Path.GetPathRoot(target)!).AvailableFreeSpace < Math.Max(1_048_576, e.Size))
-                            throw new ArchiveProblem("disk-full", "目标磁盘剩余空间不足。");
-                        using var tempStream = output.CreateTemporaryFile(temp);
-                        long recoveryOffset = recovery.TrackFile(temp, tempStream);
-                        operation.Write(tempStream);
-                        tempStream.Flush();
-                        ct.ThrowIfCancellationRequested();
-                        if (e.Size >= 0 && tempStream.Length != e.Size) throw new ArchiveProblem("integrity", "解压长度校验失败。");
-                        bytes = checked(bytes + current);
-                        if (zoneIdentifier != null) output.WriteZoneIdentifier(temp, zoneIdentifier);
-                        if (File.Exists(target)) SafeOutput.RejectReparse(target);
-                        // Rename is on the same volume. Existing hard links are replaced, never written through.
-                        output.CommitFile(tempStream, temp, target, request.Conflict == ConflictPolicy.Overwrite, e.LastModifiedTime);
-                        recovery.MarkCommitted(recoveryOffset);
-                        completed++;
-                        emit(new() { Message = e.Key ?? "", Bytes = bytes, Completed = completed, Skipped = skipped, Path = testing ? null : target });
-                        currentEntry = null;
-                    }
+                    Begin(0);
+                    byte[] buffer = new byte[131072];
+                    int read;
+                    while ((read = source.DecodedStream!.Read(buffer)) != 0) Write(buffer.AsSpan(0, read));
+                    Finish();
                 }
-                if (id + 1 != expectedCount)
-                    throw new ArchiveProblem("integrity", "压缩包提前结束，缺少目录中的条目。");
             }
-            finally
-            {
-                if (ct.IsCancellationRequested) reader?.Cancel();
-            }
+            finally { tempStream?.Dispose(); }
             return new() { Kind = "result", Success = true, Path = testing ? path : root, Bytes = bytes, Completed = completed, Skipped = skipped,
                 Message = $"{(testing ? "校验完成" : "解压完成")}：{completed:N0} 个条目，跳过 {skipped:N0} 个" };
         }
         catch (OperationCanceledException) { return Failure("cancelled", $"已取消；已完成 {completed} 个条目，保留已完成文件。"); }
         catch (Exception) when (ct.IsCancellationRequested) { return Failure("cancelled", $"已取消；已完成 {completed} 个条目，保留已完成文件。"); }
         catch (ArchiveProblem ex) { return Failure(ex.Code, ex.Message); }
-        catch (DictionarySizeLimitException)
-        {
-            return Failure("memory-limit", "压缩包请求的解码字典超过安全内存上限。请使用较小字典重新创建压缩包，再重试。");
-        }
-        catch (SharpCompress.Common.CryptographicException ex) when (ex.Message.Contains("password", StringComparison.OrdinalIgnoreCase))
-        {
-            return Failure("password", "压缩包需要密码，或当前密码无法解密。");
-        }
-        catch (InvalidFormatException ex) when (ex.Message.Equals("bad password", StringComparison.OrdinalIgnoreCase))
-        {
-            return Failure("password", "当前密码无法解密压缩包。");
-        }
-        catch (IncompleteArchiveException)
-        {
-            return Failure("volume", "压缩包不完整，请检查分卷是否齐全。");
-        }
         catch (UnauthorizedAccessException) { return Failure("access", "没有读取源文件或写入目标目录的权限。"); }
         catch (EndOfStreamException) { return Failure("format", "压缩包提前结束，请检查文件和分卷是否完整。"); }
-        catch (Exception ex) when (ex is SharpCompressException or InvalidDataException)
+        catch (Exception ex) when (ex is InvalidDataException)
         {
             diagnostic?.Invoke(ex);
             return currentEntry is null
@@ -221,35 +177,6 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
             diagnostic?.Invoke(ex);
             return Failure("archive", "压缩包处理未完成，请检查文件和分卷是否完整。");
         }
-    }
-    private static IEnumerable<(IEntry Entry, Action<Stream> Write)> Operations(IArchive archive, IReader? reader, IProgress<ProgressReport> progress)
-    {
-        var options = new ExtractionOptions { CheckCrc = true, Overwrite = false, BufferSize = 131072 };
-        if (reader != null)
-        {
-            while (reader.MoveToNextEntry()) yield return (reader.Entry, stream => reader.WriteEntryTo(stream, options));
-        }
-        else
-        {
-            foreach (var entry in archive.Entries)
-                yield return (entry, stream => entry.WriteTo(stream, options, progress));
-        }
-    }
-    private static string EntryKey(IEntry entry, bool tar)
-    {
-        string key = (entry.Key ?? "").Replace('\\', '/');
-        if (!tar) return key;
-        int start = 0;
-        while (key.Length - start > 2 && key.AsSpan(start).StartsWith("./", StringComparison.Ordinal)) start += 2;
-        return key[start..];
-    }
-
-    private static bool IsLink(IEntry e)
-    {
-        if (e is SharpCompress.Common.Rar.RarEntry rar && rar.IsRedir) return true;
-        if (e.LinkTarget != null) return true;
-        try { return (e.Attrib.GetValueOrDefault() & 0x400) != 0 || ((e.Attrib.GetValueOrDefault() >> 16) & 0xf000) == 0xa000; }
-        catch (NotImplementedException) { return false; }
     }
     private static WorkerEvent Failed(string code, string message, int completed = 0, int skipped = 0, long bytes = 0) =>
         new() { Kind = "result", Code = code, Message = message, Completed = completed, Skipped = skipped, Bytes = bytes };
@@ -387,35 +314,46 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
             if (!File.Exists(encodedArchive)) throw new IOException("压缩引擎未生成输出。");
             emit(new() { Message = "正在校验生成的压缩包", Bytes = total });
             using var verifiedOutput = snapshot.OpenExistingTemporaryFile(encodedArchive);
-            long expectedLength = 0;
-            var verificationProgress = new InlineProgress(p => {
-                ct.ThrowIfCancellationRequested();
-                if (p.BytesTransferred > expectedLength) throw new ArchiveProblem("integrity", "生成包的条目长度超出源快照。");
-            });
+            long expectedLength = 0, actualLength = 0;
+            byte[]? expectedHash = null;
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            using (var created = ArchiveFactory.OpenArchive(verifiedOutput, new ReaderOptions { Password = r.Password, LeaveStreamOpen = true, Progress = verificationProgress }))
-            using (var createdReader = created.Type == ArchiveType.SevenZip ? created.ExtractAllEntries() : null)
-            using (var verificationCancel = ct.Register(() => createdReader?.Cancel()))
+            using (var created = new NativeArchive(enginePath, encodedArchive, r.Format == "zip"
+                ? NativeArchive.Format.Zip : NativeArchive.Format.SevenZip, verifiedOutput, r.Password, null, ct))
             {
-                foreach (var item in Operations(created, createdReader, verificationProgress))
+                if ((long)created.Count > expectedFiles.Count + (long)expectedDirectories.Count)
+                    throw new ArchiveProblem("integrity", "生成包包含额外条目。");
+                var files = new Dictionary<int, (long Length, byte[] Hash)>();
+                for (int id = 0; id < created.Count; ++id)
                 {
-                    ct.ThrowIfCancellationRequested();
-                    string key = (item.Entry.Key ?? "").Replace('\\', '/').TrimEnd('/');
+                    var item = created.GetItem(id);
+                    string key = item.Key.TrimEnd('/');
                     SafeOutput.Normalize(key);
-                    if (IsLink(item.Entry) || !seen.Add(key)) throw new ArchiveProblem("integrity", "生成包出现链接或重复条目。");
-                    if (item.Entry.IsDirectory)
+                    if (item.Link || !seen.Add(key)) throw new ArchiveProblem("integrity", "生成包出现链接或重复条目。");
+                    if (item.Directory)
                     {
                         if (!expectedDirectories.Contains(key)) throw new ArchiveProblem("integrity", "生成包包含非预期目录。");
                         continue;
                     }
-                    if (!expectedFiles.TryGetValue(key, out var expected) || item.Entry.Size != expected.Length)
+                    if (!expectedFiles.TryGetValue(key, out var expected) || item.Size != expected.Length)
                         throw new ArchiveProblem("integrity", "生成包条目与源快照不一致。");
-                    expectedLength = expected.Length;
-                    using var hash = SHA256.Create();
-                    using var sink = new CryptoStream(Stream.Null, hash, CryptoStreamMode.Write, leaveOpen: true);
-                    item.Write(sink); sink.FlushFinalBlock();
-                    if (!hash.Hash!.SequenceEqual(expected.Hash)) throw new ArchiveProblem("integrity", "生成包内容校验失败，已停止提交。");
+                    files.Add(id, (expected.Length, expected.Hash));
                 }
+                unsafe void CheckBytes(nint data, int length)
+                {
+                    actualLength = checked(actualLength + length);
+                    if (actualLength > expectedLength) throw new ArchiveProblem("integrity", "生成包的条目长度超出源快照。");
+                    hash.AppendData(new ReadOnlySpan<byte>((void*)data, length));
+                }
+                created.Extract(files.Keys.ToArray(), id =>
+                {
+                    (expectedLength, expectedHash) = files[id];
+                    actualLength = 0;
+                }, CheckBytes, () =>
+                {
+                    if (actualLength != expectedLength || !hash.GetHashAndReset().SequenceEqual(expectedHash!))
+                        throw new ArchiveProblem("integrity", "生成包内容校验失败，已停止提交。");
+                });
             }
             if (expectedFiles.Keys.Any(k => !seen.Contains(k)) || expectedDirectories.Any(k => !seen.Contains(k)))
                 throw new ArchiveProblem("integrity", "生成包缺少源快照中的条目。");

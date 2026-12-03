@@ -80,7 +80,7 @@ public sealed partial class MainWindow : Window
         EmptyBrandIcon.Source = BrandIcon.Source;
         var version = typeof(MainWindow).Assembly.GetName().Version;
         VersionText.Text = $"{version?.ToString(2)}\nIDEORIN";
-        Title = "启匣 UNFOLVA";
+        Title = "启匣 UNFOLVA 公开版";
         TaskList.ItemsSource = taskRows;
         Sort.ItemsSource = new[] { "名称 ↑", "名称 ↓", "大小 ↓", "时间 ↓" }; Sort.SelectedIndex = 0;
         Encoding.ItemsSource = new[] { "编码：自动", "旧中文 GB18030", "日文 Shift-JIS", "西文 CP437" }; Encoding.SelectedIndex = 0;
@@ -273,7 +273,7 @@ public sealed partial class MainWindow : Window
             Files.ItemsSource = Array.Empty<FileRow>();
             if (!preserveView) { folder = ""; Search.Text = ""; }
             Heading.Text = Path.GetFileName(archive); Subheading.Text = archive; Subheading.ToolTip = archive;
-            Title = Heading.Text + " · 启匣 UNFOLVA";
+            Title = Heading.Text + " · 启匣 UNFOLVA 公开版";
             TaskState.Text = "准备就绪"; TaskDetail.Text = preserveView ? "目录编码预览已更新。解压将使用当前显示的编码。" : result.Message;
             Remember(archive);
             await RefreshFiles();
@@ -633,7 +633,7 @@ public sealed partial class MainWindow : Window
         dialog.Page("系统集成");
         dialog.Note("Windows 集成", false);
         IntegrationState state = IntegrationManager.Inspect();
-        var menu = new CheckBox { Content = "保留传统菜单（新菜单启用时自动去重）", IsChecked = state.MenuOwned };
+        var menu = new CheckBox { Content = "添加传统右键菜单", IsChecked = state.MenuOwned };
         var openWith = new CheckBox { Content = "添加到打开方式与默认应用候选", IsChecked = state.OpenWithOwned };
         dialog.Add(menu); dialog.Add(openWith);
         var extPanel = new WrapPanel { Margin = new Thickness(0, 3, 0, 12) }; var extensions = new List<(string Extension, CheckBox Box)>();
@@ -644,7 +644,7 @@ public sealed partial class MainWindow : Window
         dialog.Add(extPanel);
         dialog.Note("BZ2、XZ、Zstandard 当前读取其中的 TAR 内容；独立 GZip 可解出单个文件。创建格式为 ZIP 和 7z。");
         var defaults = new Button { Content = "设为默认压缩软件", HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 0, 8) };
-        defaults.Click += async (_, _) =>
+        defaults.Click += (_, _) =>
         {
             defaults.IsEnabled = false;
             defaults.Content = "正在准备…";
@@ -652,7 +652,7 @@ public sealed partial class MainWindow : Window
             {
                 string[] chosen = extensions.Where(x => x.Box.IsChecked == true).Select(x => x.Extension).ToArray();
                 if (chosen.Length == 0) { Info("选择文件类型", "请先选择要用启匣打开的格式。"); return; }
-                await IntegrationManager.Apply(IntegrationManager.Inspect().MenuOwned, true, chosen);
+                IntegrationManager.Apply(IntegrationManager.Inspect().MenuOwned, true, chosen);
                 openWith.IsChecked = true;
                 Process.Start(new ProcessStartInfo(IntegrationManager.DefaultAppsSettingsUri()) { UseShellExecute = true });
             }
@@ -661,58 +661,10 @@ public sealed partial class MainWindow : Window
             finally { defaults.Content = "设为默认压缩软件"; defaults.IsEnabled = true; }
         };
         dialog.Add(defaults);
-        dialog.Note("在 Windows 设置中选择启匣，再为 ZIP、7z 等格式确认默认应用。默认选择由 Windows 保存。");
-        dialog.Note("Windows 11 新菜单", false);
-        var identityStatus = new TextBlock { Text = "正在查询身份包状态…", TextWrapping = TextWrapping.Wrap }; identityStatus.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
-        dialog.Add(new ScrollViewer { Content = identityStatus, MaxHeight = 120, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Margin = new Thickness(0, 0, 0, 12) });
-        var identityButtons = new WrapPanel { Margin = new Thickness(0, 0, 0, 10) };
-        var identityInstall = new Button { Content = "启用新菜单", IsEnabled = false, Margin = new Thickness(0, 0, 8, 8) };
-        var identityRemove = new Button { Content = "移除新菜单", IsEnabled = false, Margin = new Thickness(0, 0, 8, 8) };
-        var identityRefresh = new Button { Content = "刷新状态", IsEnabled = false, Margin = new Thickness(0, 0, 0, 8) };
-        identityButtons.Children.Add(identityInstall); identityButtons.Children.Add(identityRemove); identityButtons.Children.Add(identityRefresh); dialog.Add(identityButtons);
-        async Task IdentityAction(string action)
-        {
-            identityInstall.IsEnabled = identityRemove.IsEnabled = identityRefresh.IsEnabled = false;
-            identityStatus.Text = action switch
-            {
-                "Status" => "正在查询身份包状态…",
-                "Install" => "正在启用新菜单；若 Windows 显示管理员提示，请选择“是”。未看到时可检查任务栏。",
-                _ => "正在移除新菜单…"
-            };
-            try { identityStatus.Text = await IdentityIntegration.Run(action, dialog); }
-            catch { identityStatus.Text = "菜单操作尚未确认完成，请检查 Windows 提示，随后刷新状态或重试。"; }
-            finally { identityInstall.IsEnabled = identityRemove.IsEnabled = identityRefresh.IsEnabled = true; }
-        }
-        identityInstall.Click += async (_, _) => await IdentityAction("Install");
-        bool CanRemoveIdentity()
-        {
-            if (busy || queue.Count > 0) { identityStatus.Text = "请等待当前窗口的任务完成后再移除新菜单。"; return false; }
-            try
-            {
-                foreach (var process in Process.GetProcessesByName("Ideorin.Archiver"))
-                using (process)
-                {
-                    if (process.Id == Environment.ProcessId || process.HasExited) continue;
-                    if (string.Equals(process.MainModule?.FileName, Environment.ProcessPath, StringComparison.OrdinalIgnoreCase))
-                    { identityStatus.Text = "请先完成任务并关闭其他启匣窗口，再移除新菜单。"; return false; }
-                }
-            }
-            catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException)
-            { identityStatus.Text = "暂时无法确认其他启匣窗口的任务状态，未移除新菜单。请稍后重试。"; return false; }
-            return true;
-        }
-        identityRemove.Click += async (_, _) =>
-        {
-            if (!CanRemoveIdentity()) return;
-            var confirm = new AppDialog(dialog, "移除新菜单", "移除", "取消", 520);
-            confirm.Note("将先恢复传统右键菜单，再移除 Windows 11 菜单身份。Windows 可能关闭通过新菜单打开的当前启匣窗口。请确认任务已经完成，原压缩包和解压文件会保留。", false);
-            if (confirm.ShowDialog() == true && CanRemoveIdentity()) await IdentityAction("Remove");
-        };
-        identityRefresh.Click += async (_, _) => await IdentityAction("Status");
-        dialog.Loaded += async (_, _) => await IdentityAction("Status");
-        dialog.Note("Windows 11 个人版可使用未签名身份包；启用时 Windows 会要求管理员确认，系统管理包的存储位置。不会添加证书或关闭安全功能。传统菜单开关不代表新菜单已注册。");
+        dialog.Note("在 Windows 设置中选择“启匣 UNFOLVA 公开版”，再为 ZIP、7z 等格式确认默认应用。");
+        dialog.Note("Windows 11：启用右键菜单后，可在“显示更多选项”中找到启匣公开版。");
         dialog.Page("关于");
-        dialog.Note($"启匣 UNFOLVA · R30 审计修订 · IDEORIN\n本地处理 · 免费 · 无广告 · 无账号\n自有源码 MIT · 图标 CC0\n第三方许可与发行状态见随包许可审计。\n设置目录：{AppStorage.Path}");
+        dialog.Note($"启匣 UNFOLVA 1.0 公开版 · IDEORIN\n本地处理 · 免费 · 无广告 · 无账号\n启匣源码 MIT · 图标 CC0\n第三方许可见安装目录中的 THIRD-PARTY-NOTICES.md。\n设置目录：{AppStorage.Path}");
         if (AppStorage.StorageStatus != null) dialog.Note(AppStorage.StorageStatus);
         dialog.Validate = () =>
         {
@@ -727,7 +679,7 @@ public sealed partial class MainWindow : Window
             string[] chosenExtensions = extensions.Where(x => x.Box.IsChecked == true).Select(x => x.Extension).ToArray();
             var actual = IntegrationManager.Inspect();
             if (menu.IsChecked == true || actual.MenuOwned != (menu.IsChecked == true) || actual.OpenWithOwned != (openWith.IsChecked == true) || openWith.IsChecked == true && !actual.Extensions.Order().SequenceEqual(chosenExtensions.Order()))
-                await IntegrationManager.Apply(menu.IsChecked == true, openWith.IsChecked == true, chosenExtensions);
+                IntegrationManager.Apply(menu.IsChecked == true, openWith.IsChecked == true, chosenExtensions);
             bool light = lightTheme.IsChecked == true, remember = recent.IsChecked == true;
             long maxGiB = long.Parse(gib.Text);
             int maxEntries = int.Parse(count.Text);
@@ -760,7 +712,7 @@ public sealed partial class MainWindow : Window
         {
             // Selection paths arrive only through an ephemeral, local pipe. The shell
             // restricts its ACL and verifies this process ID before sending any data.
-            using var pipe = new NamedPipeClientStream(".", "Unfolva-Shell-" + id.ToString("D"), PipeDirection.In, PipeOptions.Asynchronous);
+            using var pipe = new NamedPipeClientStream(".", "Unfolva-Public-Shell-" + id.ToString("D"), PipeDirection.In, PipeOptions.Asynchronous);
             try
             {
                 using var connectTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));

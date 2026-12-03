@@ -17,7 +17,7 @@
 
 // Shared native IExplorerCommand for both classic registration and sparse package identity.
 // No archive scanning or output writes occur while constructing a menu.
-static const CLSID CLSID_Unfolva = {0x9ca1cb78,0x282d,0x4e44,{0xa0,0x6b,0x4c,0xd9,0x63,0x42,0xd6,0xea}};
+static const CLSID CLSID_Unfolva = {0x68bfe7c6,0x5d93,0x45df,{0x9d,0xa9,0xa2,0x94,0x34,0x19,0x74,0xb5}};
 static HMODULE moduleHandle;
 static std::atomic<long> objects{0};
 static std::atomic<long> locks{0};
@@ -52,7 +52,7 @@ static HRESULT Complete(HANDLE pipe, OVERLAPPED& overlapped, DWORD& transferred)
 static std::wstring ExePath() {
     wchar_t path[32768]; DWORD n = GetModuleFileNameW(moduleHandle, path, 32768);
     std::wstring value(path, n); auto slash = value.find_last_of(L"\\/");
-    return value.substr(0, slash + 1) + L"Ideorin.Archiver.exe";
+    return value.substr(0, slash + 1) + L"Unfolva.Public.exe";
 }
 class Command;
 class Enumerator final : public IEnumExplorerCommand {
@@ -104,7 +104,7 @@ public:
         // selection file. The application receives only an unpredictable identifier.
         GUID id; if(FAILED(CoCreateGuid(&id))) return E_FAIL;
         wchar_t guid[40]; StringFromGUID2(id,guid,40);
-        std::wstring identifier(guid+1,36), name=L"\\\\.\\pipe\\Unfolva-Shell-"+identifier;
+        std::wstring identifier(guid+1,36), name=L"\\\\.\\pipe\\Unfolva-Public-Shell-"+identifier;
         PSECURITY_DESCRIPTOR descriptor=nullptr; hr=PipeSecurity(&descriptor); if(FAILED(hr)) return hr;
         SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES),descriptor,FALSE};
         Handle pipe(CreateNamedPipeW(name.c_str(),PIPE_ACCESS_OUTBOUND|FILE_FLAG_OVERLAPPED|FILE_FLAG_FIRST_PIPE_INSTANCE,

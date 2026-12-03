@@ -15,7 +15,7 @@ public static class WorkerClient
     private static async Task<WorkerEvent> RunControlled(ArchiveRequest request, Action<WorkerEvent> progress, CancellationToken token)
     {
         if (token.IsCancellationRequested) return Cancelled();
-        string exe = Path.Combine(AppContext.BaseDirectory, "Ideorin.Archiver.Worker.exe");
+        string exe = Path.Combine(AppContext.BaseDirectory, "Unfolva.Public.Worker.exe");
         var start = new ProcessStartInfo(exe)
         {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,

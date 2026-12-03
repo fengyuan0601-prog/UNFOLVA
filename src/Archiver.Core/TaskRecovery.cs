@@ -68,7 +68,7 @@ public sealed class TaskRecovery : IDisposable
         using var identity = WindowsIdentity.GetCurrent();
         var user = identity.User ?? throw new IOException("无法确认临时文件工作区的所有者。");
         var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-        string parent = Path.Combine(temporaryRoot, "Unfolva-Recovery"), root = Path.Combine(parent, user.Value);
+        string parent = Path.Combine(temporaryRoot, "Unfolva-Public-Recovery"), root = Path.Combine(parent, user.Value);
         using var guard = new SafeOutput(parent);
         var acl = new DirectorySecurity();
         acl.SetOwner(user);
