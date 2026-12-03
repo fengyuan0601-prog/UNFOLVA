@@ -226,6 +226,7 @@ struct Item
     Int64 packed;
     Int64 modified;
     UInt32 flags;
+    UInt32 crc;
 };
 
 struct Property : PROPVARIANT
@@ -303,11 +304,11 @@ extern "C" __declspec(dllexport) HRESULT WINAPI GetArchiveInfo(Session *session,
 extern "C" __declspec(dllexport) HRESULT WINAPI GetArchiveItem(Session *session, UInt32 index, Item *item)
 {
     *item = {};
-    Property path, size, packed, modified, directory, encrypted, attrib, mode, symlink, hardlink, copy, alt;
+    Property path, size, packed, modified, directory, encrypted, attrib, mode, symlink, hardlink, copy, alt, crc;
     const PROPID ids[] = {kpidPath, kpidSize, kpidPackSize, kpidMTime, kpidIsDir, kpidEncrypted, kpidAttrib,
-        kpidPosixAttrib, kpidSymLink, kpidHardLink, kpidCopyLink, kpidIsAltStream};
+        kpidPosixAttrib, kpidSymLink, kpidHardLink, kpidCopyLink, kpidIsAltStream, kpidCRC};
     Property *values[] = {&path, &size, &packed, &modified, &directory, &encrypted, &attrib,
-        &mode, &symlink, &hardlink, &copy, &alt};
+        &mode, &symlink, &hardlink, &copy, &alt, &crc};
     for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i)
     {
         HRESULT result = session->archive->GetProperty(index, ids[i], values[i]);
@@ -324,6 +325,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI GetArchiveItem(Session *session,
         (attrib.Word() & FILE_ATTRIBUTE_REPARSE_POINT) ||
         (fileType && fileType != 0x4000 && fileType != 0x8000))
         item->flags |= 4;
+    if (crc.vt == VT_UI4) { item->crc = crc.ulVal; item->flags |= 8; }
     if (path.vt == VT_BSTR) { item->path = path.bstrVal; path.vt = VT_EMPTY; }
     return S_OK;
 }

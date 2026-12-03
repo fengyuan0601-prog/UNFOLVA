@@ -19,7 +19,7 @@ foreach ($file in $expected.Keys) {
     if ((Get-FileHash -LiteralPath "$Vendor\$file").Hash -ne $expected[$file]) { throw "Unexpected upstream checksum: $file" }
 }
 foreach ($project in 'Archiver.Worker','Archiver.App') {
-    & $Dotnet publish "$root\src\$project" -c Release -o $payload --self-contained false -p:RestoreLockedMode=true -p:DebugType=none -p:DebugSymbols=false
+    & $Dotnet publish "$root\src\$project" -c Release -o $payload --self-contained false --disable-build-servers -p:UseSharedCompilation=false -p:RestoreLockedMode=true -p:ArchiveBrowserCandidate=false -p:DebugType=none -p:DebugSymbols=false
     if ($LASTEXITCODE) { throw "Could not publish $project" }
 }
 & "$root\src\Archiver.SevenZip\build-bridge.ps1" -SourceRoot "$Vendor\7zip-source" -MingwBin $MingwBin -Output "$payload\ArchiveBridge.dll"
@@ -47,7 +47,7 @@ $deletes=$files | ForEach-Object { 'Delete "$INSTDIR\'+[IO.Path]::GetRelativePat
 $folders=Get-ChildItem $payload -Recurse -Directory | Sort-Object {$_.FullName.Length} -Descending |
     ForEach-Object { 'RMDir "$INSTDIR\'+[IO.Path]::GetRelativePath($payload,$_.FullName)+'"' }
 @($deletes)+@($folders) | Set-Content -LiteralPath "$Work\uninstall-files.nsh" -Encoding utf8
-$setup=Join-Path $Work 'Unfolva-1.0-Public-Setup.exe'
+$setup=Join-Path $Work 'Unfolva-1.1-Public-Setup.exe'
 & $Nsis "/DPAYLOAD_DIR=$payload" "/DOUTPUT_FILE=$setup" "/DUNINSTALL_FILES=$Work\uninstall-files.nsh" "$root\installer\Public.nsi"
 if ($LASTEXITCODE) { throw 'Public installer compilation failed' }
 [pscustomobject]@{setup=$setup;payload=$payload;sha256=(Get-FileHash -LiteralPath $setup).Hash} |

@@ -10,7 +10,8 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
     {
         int completed = 0, skipped = 0; long bytes = 0;
         string? currentEntry = null;
-        WorkerEvent Failure(string code, string message) => Failed(code, message, completed, skipped, bytes) with { FailedEntry = currentEntry };
+        int? currentEntryId = null;
+        WorkerEvent Failure(string code, string message) => Failed(code, message, completed, skipped, bytes) with { FailedEntry = currentEntry, FailedEntryId = currentEntryId };
         try
         {
             using var recovery = new TaskRecovery();
@@ -61,21 +62,21 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
             if (declaredForOperation > request.MaxBytes) throw new ArchiveProblem("limit", "声明的解压体积超过本次安全限额，可在解压对话框调整。");
             foreach (var item in items)
             {
-                currentEntry = item.Key;
+                currentEntry = item.Key; currentEntryId = item.Id;
                 SafeOutput.Normalize(item.Key);
                 if (item.Link) throw new ArchiveProblem("unsafe-link", "压缩包包含链接或特殊条目，普通解压拒绝此条目：" + item.Key);
             }
-            currentEntry = null;
+            currentEntry = null; currentEntryId = null;
             byte[]? zoneIdentifier = testing ? null : source.GetZoneIdentifier();
             using var output = new SafeOutput(root);
             foreach (var directory in items.Where(e => e.Directory))
             {
                 ct.ThrowIfCancellationRequested();
-                currentEntry = directory.Key;
+                currentEntry = directory.Key; currentEntryId = directory.Id;
                 if (!testing) output.PinDirectory(output.Resolve(directory.Key));
                 completed++;
             }
-            currentEntry = null;
+            currentEntry = null; currentEntryId = null;
             FileStream? tempStream = null;
             string? target = null, temp = null;
             long recoveryOffset = 0, current = 0, lastReport = 0;
@@ -84,7 +85,7 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
             void Begin(int id)
             {
                 active = entries[id];
-                currentEntry = active.Key;
+                currentEntry = active.Key; currentEntryId = active.Id;
                 current = 0;
                 skip = false;
                 if (testing) return;
@@ -136,8 +137,8 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
                 }
                 bytes = checked(bytes + current);
                 if (skip) skipped++; else completed++;
-                emit(new() { Message = active.Key, Bytes = bytes, Completed = completed, Skipped = skipped, Path = testing || skip ? null : target });
-                currentEntry = null;
+                emit(new() { Message = active.Key, Bytes = bytes, Completed = completed, Skipped = skipped, Path = testing || skip ? null : target, VerifiedEntryId = testing ? active.Id : null });
+                currentEntry = null; currentEntryId = null;
             }
             try
             {

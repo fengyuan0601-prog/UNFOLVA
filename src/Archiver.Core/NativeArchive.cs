@@ -51,7 +51,11 @@ internal sealed partial class NativeArchive : IDisposable
             DateTime? time = item.Modified > 0 && item.Modified <= 2650467743999999999
                 ? DateTime.FromFileTimeUtc(item.Modified) : null;
             return new(id, path, item.Size, item.Packed, (item.Flags & 1) != 0,
-                (item.Flags & 2) != 0, time, (item.Flags & 4) != 0);
+                (item.Flags & 2) != 0, time, (item.Flags & 4) != 0)
+            {
+                Crc32 = (item.Flags & 8) != 0 ? item.Crc : null,
+                SharedPacking = Solid
+            };
         }
         finally { if (item.Path != 0) Marshal.FreeBSTR(item.Path); }
     }
@@ -186,7 +190,7 @@ internal sealed partial class NativeArchive : IDisposable
     private readonly record struct Input(ReadFn Read, SeekFn Seek, VolumeFn Volume, PasswordFn Password, ProgressFn Progress);
 
     [StructLayout(LayoutKind.Sequential)]
-    private readonly record struct Item(nint Path, long Size, long Packed, long Modified, uint Flags);
+    private readonly record struct Item(nint Path, long Size, long Packed, long Modified, uint Flags, uint Crc);
 
     [UnmanagedFunctionPointer(CallingConvention.Winapi)] private delegate int ReadFn(int stream, nint data, uint size, out uint count);
     [UnmanagedFunctionPointer(CallingConvention.Winapi)] private delegate int SeekFn(int stream, long offset, uint origin, out ulong position);

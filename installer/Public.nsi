@@ -4,7 +4,8 @@
 !include "FileFunc.nsh"
 !include "x64.nsh"
 !include "WinVer.nsh"
-!define TITLE "启匣 UNFOLVA 1.0 公开版"
+!define VERSION "1.1"
+!define TITLE "启匣 UNFOLVA 1.1 公开版"
 !define UNINSTALL "Software\Microsoft\Windows\CurrentVersion\Uninstall\UnfolvaPublic"
 !define RUNTIME_URL "https://dotnet.microsoft.com/download/dotnet/10.0"
 Name "${TITLE}"
@@ -15,12 +16,19 @@ ManifestDPIAware true
 SetFont "Microsoft YaHei UI" 10
 SetCompressor /SOLID zlib
 BrandingText "UNFOLVA · 本地处理，免费无广告"
-VIProductVersion "1.0.0.0"
+VIProductVersion "1.1.0.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${TITLE}"
 VIAddVersionKey /LANG=2052 "FileDescription" "启匣 UNFOLVA 公开版安装程序"
-VIAddVersionKey /LANG=2052 "FileVersion" "1.0"
-VIAddVersionKey /LANG=2052 "ProductVersion" "1.0"
+VIAddVersionKey /LANG=2052 "FileVersion" "${VERSION}"
+VIAddVersionKey /LANG=2052 "ProductVersion" "${VERSION}"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "2026 IDEORIN contributors"
+
+Var InstallParent
+Var PreviousDir
+Var PreviousVersion
+Var RollbackDir
+Var StageDir
+Var UpgradeCommitted
 
 !define MUI_ABORTWARNING
 !define MUI_ICON "..\assets\unfolva-icons\unfolva.ico"
@@ -35,9 +43,9 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "2026 IDEORIN contributors"
 !define MUI_TEXTCOLOR "18353C"
 !define MUI_INSTFILESPAGE_COLORS "18353C F7FAF9"
 !define MUI_WELCOMEPAGE_TITLE "欢迎使用启匣公开版"
-!define MUI_WELCOMEPAGE_TEXT "本地压缩与解压 · 免费无广告$\r$\n$\r$\n此版本与启匣个人版并行安装。默认打开方式可在启匣的系统集成设置中配置。$\r$\n$\r$\n安装目录：$INSTDIR"
+!define MUI_WELCOMEPAGE_TEXT "本地压缩与解压 · 免费无广告$\r$\n$\r$\n安装前请关闭启匣公开版及其任务。从公开版 1.0 升级时会保留原设置、Windows 关联和可回退的旧程序文件。$\r$\n$\r$\n安装目录：$INSTDIR"
 !define MUI_FINISHPAGE_TITLE "启匣公开版已安装"
-!define MUI_FINISHPAGE_TEXT "从开始菜单打开“启匣 UNFOLVA 公开版”。$\r$\n$\r$\n安装目录中的 THIRD-PARTY-NOTICES.md 列出组件、许可与源码。"
+!define MUI_FINISHPAGE_TEXT "从开始菜单打开“启匣 UNFOLVA 公开版”。$\r$\n$\r$\n升级时，1.0 的程序文件备份保存在安装目录旁的 UNFOLVA-Public-1.0-Backup 文件夹。"
 !insertmacro MUI_PAGE_WELCOME
 !define MUI_PAGE_HEADER_TEXT "许可说明"
 !define MUI_PAGE_HEADER_SUBTEXT "启匣源码采用 MIT。第三方组件保留各自的许可。"
@@ -104,7 +112,19 @@ Function .onInit
   StrCpy $INSTDIR "$LOCALAPPDATA\Programs\UNFOLVA-Public"
   IfFileExists "E:\Codex\Programs\." 0 +2
   StrCpy $INSTDIR "E:\Codex\Programs\UNFOLVA-Public"
+  ReadRegStr $PreviousDir HKCU "${UNINSTALL}" "InstallLocation"
+  ReadRegStr $PreviousVersion HKCU "${UNINSTALL}" "DisplayVersion"
+  ${If} $PreviousDir != ""
+    ${If} $PreviousDir != "E:\Codex\Programs\UNFOLVA-Public"
+    ${AndIf} $PreviousDir != "$LOCALAPPDATA\Programs\UNFOLVA-Public"
+      MessageBox MB_OK|MB_ICONSTOP "现有公开版登记的目录无法验证。请先从 Windows 设置检查安装状态。" /SD IDOK
+      SetErrorLevel 3
+      Abort
+    ${EndIf}
+    StrCpy $INSTDIR $PreviousDir
+  ${EndIf}
   !insertmacro CheckPublicPath
+  ${GetParent} "$INSTDIR" $InstallParent
   ReadEnvStr $0 "DOTNET_ROOT_X64"
   StrCmp $0 "" 0 +2
   ReadEnvStr $0 "DOTNET_ROOT"
@@ -125,26 +145,101 @@ Function .onInit
 FunctionEnd
 
 Section "启匣公开版"
-  ; Avoid any partial update when files from an installed public version are locked.
-  IfFileExists "$INSTDIR\Unfolva.Public.exe" 0 install
-  MessageBox MB_OK|MB_ICONINFORMATION "启匣公开版已安装。若需要重新安装，请先从 Windows 设置卸载公开版。" /SD IDOK
-  SetErrorLevel 3
-  Abort
-  install:
-  SetOutPath "$INSTDIR"
+  StrCpy $StageDir ""
+  StrCpy $RollbackDir ""
+  StrCpy $UpgradeCommitted 0
+  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r0'
+  ${If} $0 != -1
+    ${If} $PreviousDir != $INSTDIR
+    ${OrIf} $PreviousVersion != "1.0"
+    ${OrIfNot} ${FileExists} "$INSTDIR\Unfolva.Public.exe"
+      MessageBox MB_OK|MB_ICONINFORMATION "安装目录已被占用，或已安装此版本。请从 Windows 设置检查启匣公开版。" /SD IDOK
+      SetErrorLevel 3
+      Abort
+    ${EndIf}
+    StrCpy $RollbackDir "$INSTDIR-1.0-Backup"
+    System::Call 'kernel32::GetFileAttributesW(w "$RollbackDir") i.r0'
+    ${If} $0 != -1
+      MessageBox MB_OK|MB_ICONSTOP "已存在 1.0 的备份目录。请将它备份到其他位置后重试。$\r$\n$RollbackDir" /SD IDOK
+      SetErrorLevel 3
+      Abort
+    ${EndIf}
+  ${EndIf}
+
+  ClearErrors
+  CreateDirectory "$InstallParent"
+  IfErrors stageFailed
+  GetTempFileName $StageDir "$InstallParent"
+  IfErrors stageFailed
+  Delete "$StageDir"
+  CreateDirectory "$StageDir"
+  IfErrors stageFailed
+  SetOutPath "$StageDir"
   File /r "${PAYLOAD_DIR}\*"
-  WriteUninstaller "$INSTDIR\Uninstall-Public.exe"
+  IfErrors stageFailed
+  WriteUninstaller "$StageDir\Uninstall-Public.exe"
+  IfErrors stageFailed
+  SetOutPath "$InstallParent"
+
+  ${If} $RollbackDir != ""
+    ClearErrors
+    Rename "$INSTDIR" "$RollbackDir"
+    IfErrors occupied
+    StrCpy $UpgradeCommitted 1
+  ${EndIf}
+  ClearErrors
+  Rename "$StageDir" "$INSTDIR"
+  IfErrors rollback
+  StrCpy $StageDir ""
+
+  ClearErrors
   CreateShortcut "$SMPROGRAMS\启匣 UNFOLVA 公开版.lnk" "$INSTDIR\Unfolva.Public.exe" "" "$INSTDIR\unfolva.ico"
   WriteRegStr HKCU "${UNINSTALL}" "DisplayName" "${TITLE}"
-  WriteRegStr HKCU "${UNINSTALL}" "DisplayVersion" "1.0"
+  WriteRegStr HKCU "${UNINSTALL}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNINSTALL}" "Publisher" "IDEORIN"
   WriteRegStr HKCU "${UNINSTALL}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL}" "UninstallString" '$\"$INSTDIR\Uninstall-Public.exe$\"'
   WriteRegStr HKCU "${UNINSTALL}" "DisplayIcon" '$\"$INSTDIR\unfolva.ico$\"'
   WriteRegDWORD HKCU "${UNINSTALL}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL}" "NoRepair" 1
-SectionEnd
+  IfErrors metadataFailed
+  Goto done
 
+  stageFailed:
+    SetOutPath "$InstallParent"
+    ${If} $StageDir != ""
+      RMDir /r "$StageDir"
+    ${EndIf}
+    MessageBox MB_OK|MB_ICONSTOP "未能准备安装文件。请检查剩余空间与目录权限。" /SD IDOK
+    SetErrorLevel 7
+    Abort
+
+  occupied:
+    RMDir /r "$StageDir"
+    MessageBox MB_OK|MB_ICONSTOP "现有公开版仍被占用。请关闭公开版窗口及任务后重试。若资源管理器仍使用菜单组件，可稍后重试。" /SD IDOK
+    SetErrorLevel 8
+    Abort
+
+  rollback:
+    ${If} $UpgradeCommitted == 1
+      ClearErrors
+      Rename "$RollbackDir" "$INSTDIR"
+      IfErrors recoveryRequired
+    ${EndIf}
+    Goto stageFailed
+
+  metadataFailed:
+    MessageBox MB_OK|MB_ICONSTOP "程序文件已复制，但 Windows 安装登记未完成。旧版备份路径：$RollbackDir" /SD IDOK
+    SetErrorLevel 9
+    Abort
+
+  recoveryRequired:
+    MessageBox MB_OK|MB_ICONSTOP "安装未完成。原公开版文件仍在 $RollbackDir。关闭占用该目录的程序后可将其改回原目录。" /SD IDOK
+    SetErrorLevel 10
+    Abort
+
+  done:
+SectionEnd
 Function un.onInit
   SetRegView 64
   ReadRegStr $0 HKCU "${UNINSTALL}" "InstallLocation"

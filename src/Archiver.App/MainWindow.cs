@@ -7,6 +7,7 @@ using System.IO.Pipes;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -16,21 +17,6 @@ using Microsoft.Win32;
 
 namespace Ideorin.Archiver.App;
 
-public sealed class FileRow
-{
-    public string Key { get; init; } = "";
-    public int Id { get; init; }
-    public bool Folder { get; init; }
-    public string Name { get; init; } = "";
-    public string Glyph => Folder ? "\uE8B7" : "\uE8A5";
-    public string Size { get; init; } = "";
-    public string Type { get; init; } = "";
-    public string Modified { get; init; } = "";
-    public long Bytes { get; init; }
-    public long PackedBytes { get; init; }
-    public bool Encrypted { get; init; }
-    public bool Link { get; init; }
-}
 public sealed class TaskRow : INotifyPropertyChanged
 {
     public string Title { get; init; } = "";
@@ -58,7 +44,7 @@ public sealed partial class MainWindow : Window
     private Preferences preferences;
     private string? archiveStamp;
     private int loadedEncoding;
-    private int refreshGeneration;
+
     private static readonly string[] ConflictNames = ["保留两者，自动重命名", "跳过已有文件", "校验完成后覆盖"];
 
     public MainWindow() : this(AppStorage.Load()) { }
@@ -80,7 +66,7 @@ public sealed partial class MainWindow : Window
         EmptyBrandIcon.Source = BrandIcon.Source;
         var version = typeof(MainWindow).Assembly.GetName().Version;
         VersionText.Text = $"{version?.ToString(2)}\nIDEORIN";
-        Title = "启匣 UNFOLVA 公开版";
+        Title = Program.AppTitle;
         TaskList.ItemsSource = taskRows;
         Sort.ItemsSource = new[] { "名称 ↑", "名称 ↓", "大小 ↓", "时间 ↓" }; Sort.SelectedIndex = 0;
         Encoding.ItemsSource = new[] { "编码：自动", "旧中文 GB18030", "日文 Shift-JIS", "西文 CP437" }; Encoding.SelectedIndex = 0;
@@ -99,7 +85,9 @@ public sealed partial class MainWindow : Window
         TestButton.Click += async (_, _) => await Guard(TestArchive);
         ClearSelectionButton.IsEnabled = false;
         ClearSelectionButton.Click += (_, _) => ClearSelections();
-        UpButton.Click += (_, _) => GoUp();
+        UpButton.Click += async (_, _) => await Guard(GoUp);
+        OverviewButton.Click += async (_, _) => await Guard(ToggleOverview);
+        Files.LoadingRow += (_, e) => ApplyDetailsVisibility(e.Row);
         CancelButton.Click += (_, _) => { active?.Cancel(); TaskState.Text = "正在取消…"; };
         CancelAllButton.Click += (_, _) => CancelAll();
         OutputButton.Click += (_, _) => { if (lastOutput.Length > 0) OpenFolder(lastOutput); };
@@ -107,8 +95,8 @@ public sealed partial class MainWindow : Window
         CompactTasksButton.Click += async (_, _) => await Guard(CompactTasks);
         TaskList.MouseDoubleClick += async (_, _) => await Guard(TaskInfo);
         searchTimer.Tick += (_, _) => { searchTimer.Stop(); _ = RefreshFiles(); };
-        Search.TextChanged += (_, _) => { searchTimer.Stop(); searchTimer.Start(); };
-        Sort.SelectionChanged += async (_, _) => await RefreshFiles();
+        Search.TextChanged += (_, _) => { if (!changingView) { searchTimer.Stop(); searchTimer.Start(); } };
+        Sort.SelectionChanged += async (_, _) => { if (!changingView) { searchTimer.Stop(); await RefreshFiles(); } };
         Encoding.SelectionChanged += async (_, _) =>
         {
             if (changingEncoding || loading || archive.Length == 0) return;
@@ -125,15 +113,25 @@ public sealed partial class MainWindow : Window
         };
         Files.MouseDoubleClick += async (_, e) =>
         {
-            if (HasVisibleDialog()) return;
-            if (FindRow(e.OriginalSource as DependencyObject) is null || Files.SelectedItem is not FileRow row) return;
-            e.Handled = true; await Guard(() => OpenRow(row));
+            if (HasVisibleDialog() || e.OriginalSource is not DependencyObject source ||
+                FindRow(source)?.Item is not FileRow row) return;
+            while (source != null && source is not DataGridRow)
+            {
+                if (source is Button or TextBox or DataGridDetailsPresenter) return;
+                source = source is Visual ? VisualTreeHelper.GetParent(source) : LogicalTreeHelper.GetParent(source);
+            }
+            e.Handled = true;
+            await Guard(() => OpenRow(row));
         };
         Files.PreviewKeyDown += async (_, e) =>
         {
-            if (HasVisibleDialog() || Keyboard.Modifiers != ModifierKeys.None) return;
-            if (e.Key == Key.Enter && Files.SelectedItem is FileRow row) { e.Handled = true; await Guard(() => OpenRow(row)); }
-            else if (e.Key == Key.Back) { e.Handled = true; GoUp(); }
+            if (HasVisibleDialog() || Keyboard.Modifiers != ModifierKeys.None || e.OriginalSource is TextBox) return;
+            if (e.Key == Key.F4 && Files.CurrentItem is FileRow current)
+            { e.Handled = true; ToggleDetails(current); }
+            else if (e.Key == Key.Enter && e.OriginalSource is not Button && Files.CurrentItem is FileRow row)
+            { e.Handled = true; await Guard(() => OpenRow(row)); }
+            else if (e.Key == Key.Back && e.OriginalSource is not Button)
+            { e.Handled = true; await Guard(GoUp); }
         };
         PreviewKeyDown += async (_, e) =>
         {
@@ -143,7 +141,9 @@ public sealed partial class MainWindow : Window
             else if (key == Key.O && Keyboard.Modifiers == ModifierKeys.Control) { e.Handled = true; await Guard(PickArchive); }
             else if (key == Key.N && Keyboard.Modifiers == ModifierKeys.Control) { e.Handled = true; await Guard(() => CreateDialog()); }
             else if (key == Key.OemComma && Keyboard.Modifiers == ModifierKeys.Control) { e.Handled = true; await Guard(Settings); }
-            else if (key == Key.Up && Keyboard.Modifiers == ModifierKeys.Alt) { e.Handled = true; GoUp(); }
+            else if (key == Key.Up && Keyboard.Modifiers == ModifierKeys.Alt) { e.Handled = true; await Guard(GoUp); }
+            else if (key == Key.Home && Keyboard.Modifiers == ModifierKeys.Control && e.OriginalSource is not TextBox)
+            { e.Handled = true; await Guard(ToggleOverview); }
         };
         DragOver += (_, e) => { e.Effects = !loading && e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None; e.Handled = true; };
         Drop += async (_, e) => { if (e.Data.GetData(DataFormats.FileDrop) is string[] paths) await Guard(() => HandlePaths(paths)); };
@@ -160,9 +160,17 @@ public sealed partial class MainWindow : Window
     }
     private Task OpenRow(FileRow row)
     {
-        if (row.Folder) { ClearSelections(); folder = row.Key.TrimEnd('/') + "/"; Search.Text = ""; return RefreshFiles(); }
-        Info("条目信息", $"{row.Name}\n{row.Size} · {row.Type}\n压缩大小：{Display.Bytes(row.PackedBytes)}（固实包可能不按文件计量）\n修改时间：{row.Modified}\n包内路径：{row.Key}\n加密：{(row.Encrypted ? "是" : "否")}\n\n{(row.Link ? "链接条目不提取。" : "请先解压到明确的目录，再打开或编辑。软件不会执行包内文件。")}");
+        if (row.Folder) return NavigateFolder(row.Key + "/");
+        ToggleDetails(row);
         return Task.CompletedTask;
+    }
+
+    private Task GoUp()
+    {
+        if (folder.Length == 0) return Task.CompletedTask;
+        string parent = folder.TrimEnd('/');
+        int slash = parent.LastIndexOf('/');
+        return NavigateFolder(slash < 0 ? "" : parent[..(slash + 1)]);
     }
     private static DataGridRow? FindRow(DependencyObject? source)
     {
@@ -180,7 +188,7 @@ public sealed partial class MainWindow : Window
         CompactTasksButton.Visibility = Visibility.Visible;
         CompactTasksButton.Content = taskRows.Count == 0 ? "任务" : $"任务 · {taskRows.Count}";
         ModifiedColumn.Visibility = ActualWidth - RailColumn.Width.Value - TaskColumn.Width.Value < 720 ? Visibility.Collapsed : Visibility.Visible;
-        Search.Width = ActualWidth < 950 ? 154 : 192;
+        Search.Width = ActualWidth < 950 ? 142 : 192;
         FitFileColumns();
     }
     private void FitFileColumns()
@@ -243,13 +251,24 @@ public sealed partial class MainWindow : Window
         {
             loading = true; ExtractButton.IsEnabled = TestButton.IsEnabled = false; TaskState.Text = "读取目录…"; EmptyText.Text = "正在读取目录…";
             Footer.Text = "正在读取压缩包目录…";
+            ArchiveNotice.Visibility = Visibility.Collapsed;
+            OverviewButton.IsEnabled = false;
             active = new(); CancelButton.IsEnabled = true; Progress.IsIndeterminate = true;
             WorkerEvent result;
+            ArchiveCatalog? loadedCatalog = null;
             try
             {
                 var operation = WorkerClient.Run(new() { Archive = path, Password = secret, CodePage = CodePage, MaxBytes = preferences.MaxGiB * 1024L * 1024 * 1024, MaxEntries = preferences.MaxEntries }, _ => { }, active.Token);
                 activeOperation = operation; result = await operation;
+                if (result.Success)
+                {
+                    var token = active.Token;
+                    var indexing = Task.Run(() => new ArchiveCatalog(result.Items ?? [], token), token);
+                    activeOperation = indexing;
+                    loadedCatalog = await indexing;
+                }
             }
+            catch (OperationCanceledException) { result = new() { Code = "cancelled", Message = "已取消读取目录。" }; }
             catch { result = new() { Code = "worker", Message = "读取进程异常退出，未确认成功。" }; }
             finally { active.Dispose(); active = null; loading = false; CancelButton.IsEnabled = false; Progress.IsIndeterminate = false; }
             if (closing) return false;
@@ -263,7 +282,9 @@ public sealed partial class MainWindow : Window
                     secret = AskPassword("输入密码重试", result.Message + "\n\n密码仅用于本次操作，不会保存。请确认密码后重试，或取消返回。");
                     if (secret != null) continue;
                 }
-                else if (result.Code != "cancelled") Info("无法打开压缩包", result.Message);
+                ArchiveNotice.Text = $"{TaskState.Text} · {Path.GetFileName(path)}{Environment.NewLine}{result.Message}";
+                ArchiveNotice.Visibility = Visibility.Visible;
+                UpdateOverview();
                 return false;
             }
             archive = result.Path ?? path; password = secret; loadedEncoding = desiredEncoding; entries = result.Items ?? [];
@@ -271,9 +292,9 @@ public sealed partial class MainWindow : Window
             // A reopened or re-decoded archive supplies a new directory snapshot.
             ClearSelections();
             Files.ItemsSource = Array.Empty<FileRow>();
-            if (!preserveView) { folder = ""; Search.Text = ""; }
+            ResetBrowser(loadedCatalog!, preserveView);
             Heading.Text = Path.GetFileName(archive); Subheading.Text = archive; Subheading.ToolTip = archive;
-            Title = Heading.Text + " · 启匣 UNFOLVA 公开版";
+            Title = Heading.Text + " · " + Program.AppTitle;
             TaskState.Text = "准备就绪"; TaskDetail.Text = preserveView ? "目录编码预览已更新。解压将使用当前显示的编码。" : result.Message;
             Remember(archive);
             await RefreshFiles();
@@ -282,63 +303,6 @@ public sealed partial class MainWindow : Window
         }
         return false;
     }
-    private async Task RefreshFiles()
-    {
-        if (Files == null) return;
-        int generation = ++refreshGeneration; string query = Search.Text.Trim(), currentFolder = folder; int sort = Sort.SelectedIndex; var snapshot = entries;
-        var rows = await Task.Run(() =>
-        {
-            var list = new List<FileRow>(); var folders = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var item in snapshot)
-            {
-                string key = item.Key.TrimEnd('/');
-                if (query.Length > 0)
-                {
-                    if (key.Contains(query, StringComparison.OrdinalIgnoreCase)) list.Add(Row(item, key)); continue;
-                }
-                if (!key.StartsWith(currentFolder, StringComparison.Ordinal) || key.Length <= currentFolder.Length) continue;
-                string rest = key[currentFolder.Length..]; int slash = rest.IndexOf('/');
-                if (slash >= 0)
-                {
-                    string prefix = currentFolder + rest[..slash];
-                    if (folders.Add(prefix)) list.Add(new() { Folder = true, Id = -1, Key = prefix, Name = rest[..slash], Size = "—", Type = "文件夹", Modified = "—" });
-                }
-                else if (!item.Directory || folders.Add(key)) list.Add(Row(item, rest));
-            }
-            return (sort switch
-            {
-                1 => list.OrderByDescending(x => x.Folder).ThenByDescending(x => x.Name, StringComparer.CurrentCultureIgnoreCase),
-                2 => list.OrderByDescending(x => x.Folder).ThenByDescending(x => x.Bytes),
-                3 => list.OrderByDescending(x => x.Folder).ThenByDescending(x => x.Modified),
-                _ => list.OrderByDescending(x => x.Folder).ThenBy(x => x.Name, StringComparer.CurrentCultureIgnoreCase)
-            }).ToArray();
-        });
-        if (generation != refreshGeneration || closing) return;
-        restoringRows = true;
-        try
-        {
-            Files.ItemsSource = rows;
-            foreach (var row in rows)
-            {
-                var key = SelectionKey(row);
-                if (selectedRows.ContainsKey(key))
-                {
-                    Files.SelectedItems.Add(row);
-                    selectedRows[key] = row;
-                }
-            }
-        }
-        finally { restoringRows = false; }
-        EmptyPanel.Visibility = rows.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-        Files.HeadersVisibility = archive.Length == 0 ? DataGridHeadersVisibility.None : DataGridHeadersVisibility.Column;
-        EmptyText.Text = archive.Length == 0 ? "把压缩包拖到这里" : query.Length > 0 ? "没有找到匹配的文件" : "这个目录是空的";
-        EmptyHint.Text = archive.Length == 0 ? "ZIP · 7z · RAR · GZip · TAR 系列" : query.Length > 0 ? "试试其他名称，或清空搜索后查看全部文件。" : "可以返回上层，查看压缩包中的其他内容。";
-        EmptyOpenButton.Visibility = archive.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-        PathText.Text = query.Length > 0 ? "在整个压缩包中搜索" : folder.Length == 0 ? "压缩包根目录" : folder;
-        PathText.ToolTip = PathText.Text; UpButton.IsEnabled = folder.Length > 0; UpdateFooter();
-    }
-    private static FileRow Row(ArchiveItem item, string name) => new() { Key = item.Key.TrimEnd('/'), Id = item.Id, Folder = item.Directory, Name = name, Size = item.SizeText, Type = item.TypeText, Modified = item.ModifiedText, Bytes = item.Size, PackedBytes = item.PackedSize, Encrypted = item.Encrypted, Link = item.Link };
-    private void GoUp() { ClearSelections(); string f = folder.TrimEnd('/'); int at = f.LastIndexOf('/'); folder = at >= 0 ? f[..(at + 1)] : ""; _ = RefreshFiles(); }
     private static (string? Folder, int Id) SelectionKey(FileRow row) =>
         row.Folder ? (row.Key, -1) : (null, row.Id);
 
@@ -354,7 +318,7 @@ public sealed partial class MainWindow : Window
         ClearSelectionButton.IsEnabled = selectedRows.Count > 0;
         if (archive.Length == 0) return;
         var selected = selectedRows.Values;
-        decimal bytes = selected.Count == 0 ? entries.Sum(x => (decimal)Math.Max(0, x.Size)) : selected.Sum(x => (decimal)Math.Max(0, x.Bytes));
+        decimal bytes = selected.Count == 0 ? catalog.Root.Bytes : selected.Sum(x => (decimal)Math.Max(0, x.Bytes));
         string size = bytes > long.MaxValue ? "> 8 EB" : Display.Bytes((long)bytes);
         int hidden = selected.Count - Files.SelectedItems.Count;
         string detail = selected.Any(row => row.Folder) ? "包含所选文件夹的子项" : size;
@@ -399,6 +363,12 @@ public sealed partial class MainWindow : Window
         {
             if (!ValidDestination(destination.Text)) return dialog.Error("请选择有效的绝对目录路径。", destination);
             if (!long.TryParse(max.Text, out long gib) || gib is < 1 or > 1_000_000) return dialog.Error("请输入 1–1000000 之间的整数 GiB。", max);
+            if (conflict.SelectedIndex == 2)
+            {
+                var confirm = new AppDialog(dialog, "确认覆盖同名文件", "校验后覆盖", "返回", 500);
+                confirm.Note("目标目录中同名文件会在对应条目校验成功后替换。");
+                return confirm.ShowDialog() == true;
+            }
             return true;
         };
         // Folder fields position their caret when loaded; select the custom
@@ -497,17 +467,35 @@ public sealed partial class MainWindow : Window
                 {
                     row.Status = "进行中"; TaskState.Text = row.Title; TaskDetail.Text = request.Destination;
                     active = new(); CancelButton.IsEnabled = true; Progress.IsIndeterminate = true; WorkerEvent result;
+                    var runCancellation = active;
+                    var checkedRows = BeginVerification(request);
+                    long lastUpdate = 0;
                     try
                     {
-                        result = await WorkerClient.Run(request, update => Dispatcher.BeginInvoke(() =>
+                        result = await WorkerClient.Run(request, update =>
                         {
-                            if (closing) return;
-                            TaskDetail.Text = $"{update.Message}\n{Display.Bytes(update.Bytes)} · 已完成 {update.Completed:N0} 个";
-                            if (update.TotalBytes is > 0) { Progress.IsIndeterminate = false; Progress.Value = Math.Clamp(100d * update.Bytes / update.TotalBytes.Value, 0, 100); } else Progress.IsIndeterminate = true;
-                        }), active.Token);
+                            if (update.VerifiedEntryId is int id) checkedRows?.Completed.TryAdd(id, 0);
+                            long now = Environment.TickCount64;
+                            if (now - lastUpdate < 120) return;
+                            lastUpdate = now;
+                            Dispatcher.BeginInvoke(() =>
+                            {
+                                if (closing || !ReferenceEquals(active, runCancellation)) return;
+                                TaskDetail.Text = $"{update.Message}{Environment.NewLine}{Display.Bytes(update.Bytes)} · 已完成 {update.Completed:N0} 个";
+                                if (update.TotalBytes is > 0) { Progress.IsIndeterminate = false; Progress.Value = Math.Clamp(100d * update.Bytes / update.TotalBytes.Value, 0, 100); }
+                                else Progress.IsIndeterminate = true;
+                                UpdateOpenDetails();
+                            });
+                        }, active.Token);
                     }
                     catch { result = new() { Code = "worker", Message = "任务进程意外退出，未确认成功。" }; }
                     finally { active.Dispose(); active = null; CancelButton.IsEnabled = false; }
+                    if (checkedRows != null)
+                    {
+                        checkedRows.Result = result;
+                        if (result.Success) checkedRows.Completed.Clear();
+                        UpdateOpenDetails();
+                    }
                     row.Result = result; row.Status = result.Message;
                     TaskState.Text = result.Success ? "任务完成" : result.Code == "cancelled" ? "任务已取消" : "任务未完成";
                     Footer.Text = TaskState.Text + " · " + result.Message + " · 可在任务中查看详情";
@@ -622,6 +610,8 @@ public sealed partial class MainWindow : Window
         var darkTheme = new RadioButton { Content = "深海石墨", GroupName = "Appearance", IsChecked = !preferences.Light, Style = (Style)FindResource("ThemeChoice"), Margin = new Thickness(0, 0, 8, 0) };
         var lightTheme = new RadioButton { Content = "浅色", GroupName = "Appearance", IsChecked = preferences.Light, Style = (Style)FindResource("ThemeChoice") };
         var theme = new WrapPanel(); theme.Children.Add(darkTheme); theme.Children.Add(lightTheme); dialog.Field("外观", theme);
+        var reduceMotion = new CheckBox { Content = "减少动态效果", IsChecked = preferences.ReduceMotion };
+        dialog.Add(reduceMotion);
         var output = AddFolder(dialog, "默认输出父目录（留空：压缩包所在目录）", preferences.OutputFolder);
         var conflict = AppDialog.Choices(ConflictNames, preferences.Conflict); dialog.Field("默认同名文件策略", conflict);
         dialog.Page("安全与记录");
@@ -631,17 +621,18 @@ public sealed partial class MainWindow : Window
         bool clearRecent = false; var clear = new Button { Content = "清空最近记录", HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 5, 0, 15) };
         clear.Click += (_, _) => { clearRecent = true; clear.Content = "应用后清空"; }; dialog.Add(clear);
         dialog.Page("系统集成");
-        dialog.Note("Windows 集成", false);
+        dialog.Note(Program.IsBrowserCandidate ? "浏览候选版 · 系统集成已停用" : "Windows 集成", false);
         IntegrationState state = IntegrationManager.Inspect();
         var menu = new CheckBox { Content = "添加传统右键菜单", IsChecked = state.MenuOwned };
         var openWith = new CheckBox { Content = "添加到打开方式与默认应用候选", IsChecked = state.OpenWithOwned };
         dialog.Add(menu); dialog.Add(openWith);
+        menu.IsEnabled = openWith.IsEnabled = !Program.IsBrowserCandidate;
         var extPanel = new WrapPanel { Margin = new Thickness(0, 3, 0, 12) }; var extensions = new List<(string Extension, CheckBox Box)>();
         foreach (string extension in IntegrationManager.Extensions)
         {
             var box = new CheckBox { Content = extension, IsChecked = state.Extensions.Contains(extension), Margin = new Thickness(0, 4, 16, 4) }; extensions.Add((extension, box)); extPanel.Children.Add(box);
         }
-        dialog.Add(extPanel);
+        extPanel.IsEnabled = !Program.IsBrowserCandidate; dialog.Add(extPanel);
         dialog.Note("BZ2、XZ、Zstandard 当前读取其中的 TAR 内容；独立 GZip 可解出单个文件。创建格式为 ZIP 和 7z。");
         var defaults = new Button { Content = "设为默认压缩软件", HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 0, 8) };
         defaults.Click += (_, _) =>
@@ -660,11 +651,11 @@ public sealed partial class MainWindow : Window
             { Info("无法打开默认应用设置", e.Message); }
             finally { defaults.Content = "设为默认压缩软件"; defaults.IsEnabled = true; }
         };
-        dialog.Add(defaults);
+        defaults.IsEnabled = !Program.IsBrowserCandidate; dialog.Add(defaults);
         dialog.Note("在 Windows 设置中选择“启匣 UNFOLVA 公开版”，再为 ZIP、7z 等格式确认默认应用。");
         dialog.Note("Windows 11：启用右键菜单后，可在“显示更多选项”中找到启匣公开版。");
         dialog.Page("关于");
-        dialog.Note($"启匣 UNFOLVA 1.0 公开版 · IDEORIN\n本地处理 · 免费 · 无广告 · 无账号\n启匣源码 MIT · 图标 CC0\n第三方许可见安装目录中的 THIRD-PARTY-NOTICES.md。\n设置目录：{AppStorage.Path}");
+        dialog.Note($"{Program.AppTitle} {typeof(MainWindow).Assembly.GetName().Version?.ToString(2)} · IDEORIN\n本地处理 · 免费 · 无广告 · 无账号\n启匣源码 MIT · 图标 CC0\n第三方许可见安装目录中的 THIRD-PARTY-NOTICES.md。\n设置目录：{AppStorage.Path}");
         if (AppStorage.StorageStatus != null) dialog.Note(AppStorage.StorageStatus);
         dialog.Validate = () =>
         {
@@ -678,7 +669,7 @@ public sealed partial class MainWindow : Window
             Footer.Text = "正在保存设置并核对菜单…";
             string[] chosenExtensions = extensions.Where(x => x.Box.IsChecked == true).Select(x => x.Extension).ToArray();
             var actual = IntegrationManager.Inspect();
-            if (menu.IsChecked == true || actual.MenuOwned != (menu.IsChecked == true) || actual.OpenWithOwned != (openWith.IsChecked == true) || openWith.IsChecked == true && !actual.Extensions.Order().SequenceEqual(chosenExtensions.Order()))
+            if (!Program.IsBrowserCandidate && (menu.IsChecked == true || actual.MenuOwned != (menu.IsChecked == true) || actual.OpenWithOwned != (openWith.IsChecked == true) || openWith.IsChecked == true && !actual.Extensions.Order().SequenceEqual(chosenExtensions.Order())))
                 IntegrationManager.Apply(menu.IsChecked == true, openWith.IsChecked == true, chosenExtensions);
             bool light = lightTheme.IsChecked == true, remember = recent.IsChecked == true;
             long maxGiB = long.Parse(gib.Text);
@@ -689,6 +680,8 @@ public sealed partial class MainWindow : Window
                 return current with
                 {
                     Light = light != initial.Light ? light : current.Light,
+                    ReduceMotion = (reduceMotion.IsChecked == true) != initial.ReduceMotion
+                        ? reduceMotion.IsChecked == true : current.ReduceMotion,
                     OutputFolder = output.Text != initial.OutputFolder ? output.Text : current.OutputFolder,
                     Conflict = conflict.SelectedIndex != initial.Conflict ? conflict.SelectedIndex : current.Conflict,
                     MaxGiB = maxGiB != initial.MaxGiB ? maxGiB : current.MaxGiB,

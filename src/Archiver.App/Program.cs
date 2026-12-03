@@ -11,6 +11,14 @@ namespace Ideorin.Archiver.App;
 
 public static class Program
 {
+#if BROWSER_CANDIDATE
+    internal static bool IsBrowserCandidate => true;
+    internal const string AppTitle = "启匣 UNFOLVA · 浏览候选版";
+#else
+    internal static bool IsBrowserCandidate => false;
+    internal const string AppTitle = "启匣 UNFOLVA 公开版";
+#endif
+
     [STAThread]
     public static void Main()
     {
@@ -27,14 +35,16 @@ public static class Program
             }
             catch { }
         };
+        var preferences = AppStorage.Load();
         _ = Task.Run(() => TaskRecovery.RecoverPending(WorkerClient.TemporaryRoot));
-        application.Run(new MainWindow(AppStorage.Load(), startupCommand));
+        application.Run(new MainWindow(preferences, startupCommand));
     }
 }
 
 public sealed record Preferences
 {
     public bool Light { get; init; }
+    public bool ReduceMotion { get; init; }
     public bool RememberRecent { get; init; }
     public string[] Recent { get; init; } = [];
     public string OutputFolder { get; init; } = "";
@@ -50,8 +60,10 @@ public static class AppStorage
         get { using var identity = WindowsIdentity.GetCurrent(); return identity.User ?? throw new IOException("无法确认 Windows 用户，设置不会保存。"); }
     }
     public static string Path => System.IO.Path.Combine(
-        Directory.Exists(@"E:\CHATGPT") ? @"E:\CHATGPT\Unfolva.Public\UserData"
-            : System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UNFOLVA-Public", "UserData"),
+        Program.IsBrowserCandidate && Directory.Exists(@"E:\CHATGPT")
+            ? @"E:\CHATGPT\UNFOLVA\07-Browser-Candidate\UserData"
+            : Directory.Exists(@"E:\CHATGPT") ? @"E:\CHATGPT\Unfolva.Public\UserData"
+            : System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Program.IsBrowserCandidate ? "UNFOLVA-BrowserCandidate" : "UNFOLVA-Public", "UserData"),
         CurrentUser.Value);
     public static string? StorageStatus { get; private set; }
     private static SafeOutput OpenPrivateDirectory()
@@ -106,7 +118,7 @@ public static class AppStorage
 
     private static Preferences WithPreferencesLock(Func<SafeOutput, string, Preferences> action)
     {
-        using var mutex = new Mutex(false, @"Global\UNFOLVA-Public-Preferences-" + CurrentUser.Value);
+        using var mutex = new Mutex(false, (Program.IsBrowserCandidate ? @"Local\UNFOLVA-BrowserCandidate-Preferences-" : @"Global\UNFOLVA-Public-Preferences-") + CurrentUser.Value);
         bool acquired;
         try { acquired = mutex.WaitOne(TimeSpan.FromSeconds(3)); }
         catch (AbandonedMutexException) { acquired = true; }

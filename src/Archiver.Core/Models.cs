@@ -24,6 +24,8 @@ public sealed record ArchiveRequest
 public sealed record ArchiveItem(int Id, string Key, long Size, long PackedSize, bool Directory,
     bool Encrypted, DateTime? Modified, bool Link)
 {
+    public uint? Crc32 { get; init; }
+    public bool SharedPacking { get; init; }
     public string Name => Key.TrimEnd('/').Split('/').Last();
     public string SizeText => Directory ? "—" : Display.Bytes(Size);
     public string TypeText => Directory ? "文件夹" : (Link ? "链接（不提取）" : Path.GetExtension(Name).TrimStart('.').ToUpperInvariant() + " 文件");
@@ -40,6 +42,8 @@ public sealed record WorkerEvent
     public int Completed { get; init; }
     public int Skipped { get; init; }
     public string? FailedEntry { get; init; }
+    public int? FailedEntryId { get; init; }
+    public int? VerifiedEntryId { get; init; }
     public ArchiveItem[]? Items { get; init; }
     public string? ArchiveStamp { get; init; }
     public bool Success { get; init; }

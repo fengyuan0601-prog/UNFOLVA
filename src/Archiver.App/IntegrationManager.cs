@@ -57,6 +57,7 @@ public static class IntegrationManager
     public static void Apply(bool menu, bool openWith, string[] selected)
     {
 
+        if (Program.IsBrowserCandidate) throw new InvalidOperationException("浏览候选版的系统集成已停用。");
         selected = selected.Intersect(Extensions, StringComparer.OrdinalIgnoreCase).ToArray();
         if (menu && !File.Exists(Dll)) throw new InvalidOperationException("当前目录缺少 Unfolva.Public.Shell.dll，无法启用右键菜单。请保留完整发行目录后重试。");
         using var hive = Hive();
