@@ -61,6 +61,8 @@ $stamp=[DateTime]::new(2026,1,1,0,0,0,[DateTimeKind]::Utc)
 $commitTime=& git -C $root log -1 --format=%ct 2>$null
 if ($LASTEXITCODE -eq 0 -and $commitTime -match '^\d+$') { $stamp=[DateTimeOffset]::FromUnixTimeSeconds([long]$commitTime).UtcDateTime }
 Get-ChildItem $payload -Recurse -Force | ForEach-Object { $_.LastWriteTimeUtc=$stamp }
+# The wizard bitmaps are embedded as files too; their checkout time would otherwise differ per clone.
+Get-Item -LiteralPath "$root\assets\installer-header.bmp","$root\assets\installer-sidebar.bmp" | ForEach-Object { $_.LastWriteTimeUtc=$stamp }
 $setup=Join-Path $Work 'Unfolva-1.1.1-Public-Setup.exe'
 & $Nsis "/DPAYLOAD_DIR=$payload" "/DOUTPUT_FILE=$setup" "/DUNINSTALL_FILES=$Work\uninstall-files.nsh" "$root\installer\Public.nsi"
 if ($LASTEXITCODE) { throw 'Public installer compilation failed' }
