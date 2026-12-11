@@ -1,0 +1,11 @@
+# Text files are stored with LF and always checked out with CRLF, matching .editorconfig.
+# Release builds ship some of these files and compile others, so a fixed checkout format
+# keeps builds byte-identical whatever core.autocrlf each machine uses.
+* text=auto eol=crlf
+
+*.png binary
+*.bmp binary
+*.ico binary
+*.7z binary
+*.dll binary
+*.exe binary
