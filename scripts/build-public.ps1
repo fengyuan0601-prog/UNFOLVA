@@ -18,12 +18,20 @@ $expected=@{
 foreach ($file in $expected.Keys) {
     if ((Get-FileHash -LiteralPath "$Vendor\$file").Hash -ne $expected[$file]) { throw "Unexpected upstream checksum: $file" }
 }
+# Earlier builds with other settings can leave intermediates that publish reuses as up to date.
+# Start every release build from clean project outputs so identical sources give identical files.
+foreach ($project in 'Archiver.Core','Archiver.Worker','Archiver.App') {
+    foreach ($output in 'bin','obj') {
+        $path = Join-Path "$root\src\$project" $output
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+    }
+}
 foreach ($project in 'Archiver.Worker','Archiver.App') {
     & $Dotnet publish "$root\src\$project" -c Release -o $payload --self-contained false --disable-build-servers -p:UseSharedCompilation=false -p:RestoreLockedMode=true -p:ArchiveBrowserCandidate=false -p:DebugType=none -p:DebugSymbols=false
     if ($LASTEXITCODE) { throw "Could not publish $project" }
 }
 & "$root\src\Archiver.SevenZip\build-bridge.ps1" -SourceRoot "$Vendor\7zip-source" -MingwBin $MingwBin -Output "$payload\ArchiveBridge.dll"
-& "$MingwBin\g++.exe" -shared -O2 -std=c++17 -s -static -static-libgcc -static-libstdc++ -municode "$root\src\Archiver.Shell\ShellCommand.cpp" -o "$payload\Unfolva.Public.Shell.dll" -lole32 -lshlwapi -luuid -lshell32 -ladvapi32
+& "$MingwBin\g++.exe" -shared -O2 -std=c++17 -s -static -static-libgcc -static-libstdc++ -municode "-Wl,--no-insert-timestamp" "-Wl,--disable-auto-image-base" "-ffile-prefix-map=$root=src" "$root\src\Archiver.Shell\ShellCommand.cpp" -o "$payload\Unfolva.Public.Shell.dll" -lole32 -lshlwapi -luuid -lshell32 -ladvapi32
 if ($LASTEXITCODE) { throw 'Could not compile the Explorer menu' }
 Copy-Item -LiteralPath "$Vendor\7z.exe","$Vendor\7z.dll" -Destination $engine
 Copy-Item -LiteralPath "$Vendor\7z2606-src.7z" -Destination $source
@@ -47,7 +55,13 @@ $deletes=$files | ForEach-Object { 'Delete "$INSTDIR\'+[IO.Path]::GetRelativePat
 $folders=Get-ChildItem $payload -Recurse -Directory | Sort-Object {$_.FullName.Length} -Descending |
     ForEach-Object { 'RMDir "$INSTDIR\'+[IO.Path]::GetRelativePath($payload,$_.FullName)+'"' }
 @($deletes)+@($folders) | Set-Content -LiteralPath "$Work\uninstall-files.nsh" -Encoding utf8
-$setup=Join-Path $Work 'Unfolva-1.1-Public-Setup.exe'
+# NSIS stores each file's write time. Use the source commit time (or a fixed date outside a
+# repository) so that the installer depends only on its inputs, not on when it was built.
+$stamp=[DateTime]::new(2026,1,1,0,0,0,[DateTimeKind]::Utc)
+$commitTime=& git -C $root log -1 --format=%ct 2>$null
+if ($LASTEXITCODE -eq 0 -and $commitTime -match '^\d+$') { $stamp=[DateTimeOffset]::FromUnixTimeSeconds([long]$commitTime).UtcDateTime }
+Get-ChildItem $payload -Recurse -Force | ForEach-Object { $_.LastWriteTimeUtc=$stamp }
+$setup=Join-Path $Work 'Unfolva-1.1.1-Public-Setup.exe'
 & $Nsis "/DPAYLOAD_DIR=$payload" "/DOUTPUT_FILE=$setup" "/DUNINSTALL_FILES=$Work\uninstall-files.nsh" "$root\installer\Public.nsi"
 if ($LASTEXITCODE) { throw 'Public installer compilation failed' }
 [pscustomobject]@{setup=$setup;payload=$payload;sha256=(Get-FileHash -LiteralPath $setup).Hash} |

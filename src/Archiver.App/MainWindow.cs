@@ -30,6 +30,15 @@ public sealed class TaskRow : INotifyPropertyChanged
 
 public sealed partial class MainWindow : Window
 {
+    // "1.1" for a minor release, "1.1.1" for a maintenance release.
+    private static string DisplayVersion
+    {
+        get
+        {
+            var v = typeof(MainWindow).Assembly.GetName().Version;
+            return v == null ? "" : v.ToString(v.Build > 0 ? 3 : 2);
+        }
+    }
     private readonly ObservableCollection<TaskRow> taskRows = [];
     private readonly Queue<(ArchiveRequest Request, TaskRow Row)> queue = new();
     private readonly DispatcherTimer searchTimer = new() { Interval = TimeSpan.FromMilliseconds(180) };
@@ -64,8 +73,7 @@ public sealed partial class MainWindow : Window
         Icon = BitmapFrame.Create(new Uri(Path.Combine(AppContext.BaseDirectory, "unfolva.ico")));
         BrandIcon.Source = new BitmapImage(new Uri(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.png")));
         EmptyBrandIcon.Source = BrandIcon.Source;
-        var version = typeof(MainWindow).Assembly.GetName().Version;
-        VersionText.Text = $"{version?.ToString(2)}\nIDEORIN";
+        VersionText.Text = $"{DisplayVersion}\nIDEORIN";
         Title = Program.AppTitle;
         TaskList.ItemsSource = taskRows;
         Sort.ItemsSource = new[] { "名称 ↑", "名称 ↓", "大小 ↓", "时间 ↓" }; Sort.SelectedIndex = 0;
@@ -437,7 +445,7 @@ public sealed partial class MainWindow : Window
         destination.SetBinding(ToolTipProperty, new System.Windows.Data.Binding(nameof(TextBox.Text)) { Source = destination });
         dialog.Loaded += (_, _) => { destination.Focus(); SelectArchiveName(); };
         format.SelectionChanged += (_, _) => { headers.IsEnabled = format.SelectedIndex == 1; destination.Text = Path.ChangeExtension(destination.Text, format.SelectedIndex == 1 ? ".7z" : ".zip"); SelectArchiveName(); };
-        dialog.Note("ZIP 密码支持 1–99 位可打印 ASCII；中文密码请选 7z。创建前准备临时副本，目标盘需留有相应空间。已有压缩包不会被覆盖。");
+        dialog.Note("ZIP 密码支持 1–99 位可打印 ASCII；中文密码请选 7z。创建时先在系统临时位置复制源文件，系统盘与目标盘都需留有足够空间。已有压缩包不会被覆盖。");
         dialog.Validate = () =>
         {
             if (!ValidDestination(destination.Text)) return dialog.Error("请输入完整的目标文件路径。", destination);
@@ -655,7 +663,7 @@ public sealed partial class MainWindow : Window
         dialog.Note("在 Windows 设置中选择“启匣 UNFOLVA 公开版”，再为 ZIP、7z 等格式确认默认应用。");
         dialog.Note("Windows 11：启用右键菜单后，可在“显示更多选项”中找到启匣公开版。");
         dialog.Page("关于");
-        dialog.Note($"{Program.AppTitle} {typeof(MainWindow).Assembly.GetName().Version?.ToString(2)} · IDEORIN\n本地处理 · 免费 · 无广告 · 无账号\n启匣源码 MIT · 图标 CC0\n第三方许可见安装目录中的 THIRD-PARTY-NOTICES.md。\n设置目录：{AppStorage.Path}");
+        dialog.Note($"{Program.AppTitle} {DisplayVersion} · IDEORIN\n本地处理 · 免费 · 无广告 · 无账号\n启匣源码 MIT · 图标 CC0\n第三方许可见安装目录中的 THIRD-PARTY-NOTICES.md。\n设置目录：{AppStorage.Path}");
         if (AppStorage.StorageStatus != null) dialog.Note(AppStorage.StorageStatus);
         dialog.Validate = () =>
         {
@@ -697,7 +705,10 @@ public sealed partial class MainWindow : Window
     }
     private static void OpenFolder(string path)
     {
-        if (Directory.Exists(path)) Process.Start(new ProcessStartInfo("explorer.exe") { UseShellExecute = false, ArgumentList = { path } });
+        // Full path: a bare name would let CreateProcess pick up an explorer.exe from the working directory.
+        string explorer = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+        if (Directory.Exists(path) && File.Exists(explorer))
+            Process.Start(new ProcessStartInfo(explorer) { UseShellExecute = false, ArgumentList = { path } });
     }
     internal static async Task<string[]> ReadStartupCommandAsync(string[] commandArgs)
     {

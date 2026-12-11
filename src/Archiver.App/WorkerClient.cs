@@ -8,7 +8,7 @@ namespace Ideorin.Archiver.App;
 
 public static class WorkerClient
 {
-    internal static string TemporaryRoot => Program.IsBrowserCandidate ? AppStorage.Path : Directory.Exists(@"E:\Codex\Temp") ? @"E:\Codex\Temp" : AppStorage.Path;
+    internal static string TemporaryRoot => AppStorage.Path;
     public static Task<WorkerEvent> Run(ArchiveRequest request, Action<WorkerEvent> progress, CancellationToken token)
         => Task.Run(() => RunControlled(request, progress, token));
 

@@ -6,8 +6,10 @@ using Microsoft.Win32.SafeHandles;
 namespace Ideorin.Archiver.Core;
 
 /// <summary>Opens each directory component relative to a held parent without following reparses.
-/// Directory handles deny data writes and delete; an open, delete-on-close guard keeps every
-/// writable leaf nonempty, also preventing reparse mutation through metadata-only handles.</summary>
+/// Directory handles deny delete, so no held component can be renamed or replaced, while other
+/// programs may still add, rename or remove unrelated entries in the same folders. An open,
+/// delete-on-close guard keeps every writable leaf nonempty, so no held directory can become a
+/// junction or mount point (NTFS only converts empty directories).</summary>
 public sealed class SafeOutput : IDisposable
 {
     private sealed class Pin(SafeFileHandle directory) : IDisposable
@@ -45,6 +47,38 @@ public sealed class SafeOutput : IDisposable
         }
         return key;
     }
+    /// <summary>Maps an archive entry name to a name Windows can store. Traversal, absolute
+    /// paths and empty components are still refused; characters, trailing dots or spaces and
+    /// device names that Windows cannot store are replaced so one such entry does not stop
+    /// the whole extraction. The result always passes <see cref="Normalize"/>.</summary>
+    public static string MapEntryKey(string key, out bool changed)
+    {
+        string original = key;
+        key = key.Replace('\\', '/').TrimEnd('/');
+        if (string.IsNullOrWhiteSpace(key) || key.StartsWith('/') || key.Contains('\0'))
+            throw new ArchiveProblem("unsafe-path", "压缩包含绝对路径或空名称：" + original);
+        var invalid = Path.GetInvalidFileNameChars();
+        var parts = key.Split('/');
+        for (int i = 0; i < parts.Length; i++)
+        {
+            string p = parts[i];
+            if (p is "" or "." or "..")
+                throw new ArchiveProblem("unsafe-path", "压缩包含不安全的路径：" + original);
+            var chars = p.ToCharArray();
+            for (int c = 0; c < chars.Length; c++)
+                if (chars[c] == ':' || Array.IndexOf(invalid, chars[c]) >= 0) chars[c] = '_';
+            p = new string(chars).TrimEnd(' ', '.');
+            if (p.Length == 0) p = "_";
+            string b = p.Split('.')[0].TrimEnd(' ').ToUpperInvariant();
+            if (b is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$" ||
+                (b.Length == 4 && (b.StartsWith("COM") || b.StartsWith("LPT")) && (char.IsDigit(b[3]) || "¹²³".Contains(b[3]))))
+                p = "_" + p;
+            parts[i] = p;
+        }
+        string mapped = string.Join('/', parts);
+        changed = mapped != key;
+        return Normalize(mapped);
+    }
     public string Resolve(string key)
     {
         string p = Path.GetFullPath(Path.Combine(Root, Normalize(key).Replace('/', Path.DirectorySeparatorChar)));
@@ -74,13 +108,13 @@ public sealed class SafeOutput : IDisposable
         SafeFileHandle handle;
         if (parent == null || parent == path)
         {
-            handle = CreateFileW(path, 0x00100081, 1, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+            handle = CreateFileW(path, 0x00100081, 3, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
             if (handle.IsInvalid) { int error = Marshal.GetLastWin32Error(); handle.Dispose(); throw NativeError(error); }
         }
         else
         {
             var parentPin = EnsureDirectory(parent, create);
-            handle = OpenRelative(parentPin.Directory, Path.GetFileName(path), 0x00100081, 1, create ? 3u : 1u, 0x00200021, 0x10);
+            handle = OpenRelative(parentPin.Directory, Path.GetFileName(path), 0x00100081, 3, create ? 3u : 1u, 0x00200021, 0x10);
         }
         try
         {
@@ -133,7 +167,7 @@ public sealed class SafeOutput : IDisposable
     {
         var handle = source.SafeFileHandle;
         if (!GetFileInformationByHandle(handle, out var info) ||
-            !GetFileInformationByHandleEx(handle, 0, out var times, (uint)Marshal.SizeOf<BasicInformation>()))
+            !GetFileInformationByHandleEx(handle, 0, out BasicInformation times,(uint)Marshal.SizeOf<BasicInformation>()))
             throw NativeError(Marshal.GetLastWin32Error());
         return FormattableString.Invariant($"{info.VolumeSerial}:{info.IndexHigh}:{info.IndexLow}:{info.SizeHigh}:{info.SizeLow}:{times.Creation}:{times.Write}:{times.Change}");
     }
@@ -291,14 +325,26 @@ public sealed class SafeOutput : IDisposable
         if (length >= buffer.Capacity) throw new IOException("文件路径过长。");
         return buffer.ToString();
     }
+    // Cloud Files placeholders (OneDrive and other sync providers) carry a reparse tag but
+    // never redirect a path: the sync filter serves their data in place. Every other
+    // reparse point, including junctions, symbolic links and mount points, is rejected.
+    internal static bool IsRedirectingReparse(uint attributes, uint tag) =>
+        (attributes & 0x400) != 0 && (tag & 0xFFFF0FFFu) != 0x9000001Au;
     private static void RejectReparse(SafeFileHandle handle)
     {
-        if (!GetFileInformationByHandle(handle, out var info)) throw NativeError(Marshal.GetLastWin32Error());
-        if ((info.Attributes & 0x400) != 0) throw new ArchiveProblem("unsafe-link", "拒绝通过符号链接或目录联接点访问文件。");
+        if (!GetFileInformationByHandleEx(handle, 9, out AttributeTagInformation info, (uint)Marshal.SizeOf<AttributeTagInformation>()))
+            throw NativeError(Marshal.GetLastWin32Error());
+        if (IsRedirectingReparse(info.Attributes, info.ReparseTag))
+            throw new ArchiveProblem("unsafe-link", "拒绝通过符号链接或目录联接点访问文件。");
     }
     public static void RejectReparse(string path)
     {
-        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0) return;
+        using var handle = CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+        if (handle.IsInvalid) throw NativeError(Marshal.GetLastWin32Error());
+        if (!GetFileInformationByHandleEx(handle, 9, out AttributeTagInformation info, (uint)Marshal.SizeOf<AttributeTagInformation>()))
+            throw NativeError(Marshal.GetLastWin32Error());
+        if (IsRedirectingReparse(info.Attributes, info.ReparseTag))
             throw new ArchiveProblem("unsafe-link", "为保护文件，拒绝通过符号链接或目录联接点写入：" + path);
     }
     public static string Rename(string path)
@@ -355,6 +401,9 @@ public sealed class SafeOutput : IDisposable
     private struct BasicInformation { public long Creation, Access, Write, Change; public uint Attributes; }
     [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass, out BasicInformation info, uint length);
+    [StructLayout(LayoutKind.Sequential)] private struct AttributeTagInformation { public uint Attributes, ReparseTag; }
+    [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass, out AttributeTagInformation info, uint length);
     [DllImport("ntdll.dll")] private static extern int NtSetInformationFile(SafeFileHandle file, out IoStatus status, byte[] info, uint length, int infoClass);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path, uint length, uint flags);
 }

@@ -59,12 +59,20 @@ public static class AppStorage
     {
         get { using var identity = WindowsIdentity.GetCurrent(); return identity.User ?? throw new IOException("无法确认 Windows 用户，设置不会保存。"); }
     }
-    public static string Path => System.IO.Path.Combine(
-        Program.IsBrowserCandidate && Directory.Exists(@"E:\CHATGPT")
-            ? @"E:\CHATGPT\UNFOLVA\07-Browser-Candidate\UserData"
-            : Directory.Exists(@"E:\CHATGPT") ? @"E:\CHATGPT\Unfolva.Public\UserData"
-            : System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Program.IsBrowserCandidate ? "UNFOLVA-BrowserCandidate" : "UNFOLVA-Public", "UserData"),
-        CurrentUser.Value);
+    // Every installation uses the per-user profile. A maintainer can redirect a
+    // test run with UNFOLVA_PUBLIC_DATA_ROOT; the release never probes drive layouts.
+    internal static string DataRoot
+    {
+        get
+        {
+            string? overrideRoot = Environment.GetEnvironmentVariable("UNFOLVA_PUBLIC_DATA_ROOT");
+            if (!string.IsNullOrWhiteSpace(overrideRoot) && System.IO.Path.IsPathFullyQualified(overrideRoot))
+                return System.IO.Path.GetFullPath(overrideRoot);
+            return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                Program.IsBrowserCandidate ? "UNFOLVA-BrowserCandidate" : "UNFOLVA-Public");
+        }
+    }
+    public static string Path => System.IO.Path.Combine(DataRoot, "UserData", CurrentUser.Value);
     public static string? StorageStatus { get; private set; }
     private static SafeOutput OpenPrivateDirectory()
     {
@@ -118,7 +126,7 @@ public static class AppStorage
 
     private static Preferences WithPreferencesLock(Func<SafeOutput, string, Preferences> action)
     {
-        using var mutex = new Mutex(false, (Program.IsBrowserCandidate ? @"Local\UNFOLVA-BrowserCandidate-Preferences-" : @"Global\UNFOLVA-Public-Preferences-") + CurrentUser.Value);
+        using var mutex = new Mutex(false, (Program.IsBrowserCandidate ? @"Local\UNFOLVA-BrowserCandidate-Preferences-" : @"Local\UNFOLVA-Public-Preferences-") + CurrentUser.Value);
         bool acquired;
         try { acquired = mutex.WaitOne(TimeSpan.FromSeconds(3)); }
         catch (AbandonedMutexException) { acquired = true; }

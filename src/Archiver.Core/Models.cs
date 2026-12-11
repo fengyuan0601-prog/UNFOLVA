@@ -26,10 +26,13 @@ public sealed record ArchiveItem(int Id, string Key, long Size, long PackedSize,
 {
     public uint? Crc32 { get; init; }
     public bool SharedPacking { get; init; }
-    public string Name => Key.TrimEnd('/').Split('/').Last();
-    public string SizeText => Directory ? "—" : Display.Bytes(Size);
-    public string TypeText => Directory ? "文件夹" : (Link ? "链接（不提取）" : Path.GetExtension(Name).TrimStart('.').ToUpperInvariant() + " 文件");
-    public string ModifiedText => Modified?.ToString("yyyy-MM-dd HH:mm") ?? "—";
+    // Display helpers are derived on each side of the pipe and are not sent over it.
+    [JsonIgnore] public string Name => Key.TrimEnd('/').Split('/').Last();
+    [JsonIgnore] public string SizeText => Directory ? "—" : Display.Bytes(Size);
+    [JsonIgnore] public string TypeText => Directory ? "文件夹" : (Link ? "链接（不提取）" : Path.GetExtension(Name).TrimStart('.').ToUpperInvariant() + " 文件");
+    // Archive times are stored as UTC; show them in the user's time zone.
+    [JsonIgnore] public string ModifiedText => Modified is DateTime m
+        ? (m.Kind == DateTimeKind.Local ? m : DateTime.SpecifyKind(m, DateTimeKind.Utc).ToLocalTime()).ToString("yyyy-MM-dd HH:mm") : "—";
 }
 public sealed record WorkerEvent
 {

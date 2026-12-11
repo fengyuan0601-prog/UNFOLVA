@@ -7,7 +7,7 @@
     <AssemblyName Condition="'$(ArchiveBrowserCandidate)' == 'true'">Unfolva.BrowserCandidate</AssemblyName>
     <DefineConstants Condition="'$(ArchiveBrowserCandidate)' == 'true'">$(DefineConstants);BROWSER_CANDIDATE</DefineConstants>
     <AssemblyTitle>启匣 UNFOLVA 公开版</AssemblyTitle>
-    <InformationalVersion>1.1</InformationalVersion>
+    <InformationalVersion>1.1.1</InformationalVersion>
     <Product>启匣 UNFOLVA 公开版</Product>
     <Description>本地压缩与解压工具</Description>
     <UseWPF>true</UseWPF>

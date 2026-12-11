@@ -60,11 +60,14 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
             long declaredForOperation = archive?.Solid == true
                 ? declared : items.Aggregate(0L, (sum, e) => checked(sum + Math.Max(0, e.Size)));
             if (declaredForOperation > request.MaxBytes) throw new ArchiveProblem("limit", "声明的解压体积超过本次安全限额，可在解压对话框调整。");
-            foreach (var item in items)
+            int renamedEntries = 0;
+            for (int i = 0; i < items.Length; i++)
             {
+                var item = items[i];
                 currentEntry = item.Key; currentEntryId = item.Id;
-                SafeOutput.Normalize(item.Key);
                 if (item.Link) throw new ArchiveProblem("unsafe-link", "压缩包包含链接或特殊条目，普通解压拒绝此条目：" + item.Key);
+                string mapped = SafeOutput.MapEntryKey(item.Key, out bool changed);
+                if (changed) { renamedEntries++; items[i] = entries[item.Id] = item with { Key = mapped }; }
             }
             currentEntry = null; currentEntryId = null;
             byte[]? zoneIdentifier = testing ? null : source.GetZoneIdentifier();
@@ -154,7 +157,8 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
             }
             finally { tempStream?.Dispose(); }
             return new() { Kind = "result", Success = true, Path = testing ? path : root, Bytes = bytes, Completed = completed, Skipped = skipped,
-                Message = $"{(testing ? "校验完成" : "解压完成")}：{completed:N0} 个条目，跳过 {skipped:N0} 个" };
+                Message = $"{(testing ? "校验完成" : "解压完成")}：{completed:N0} 个条目，跳过 {skipped:N0} 个"
+                    + (renamedEntries > 0 && !testing ? $"；{renamedEntries:N0} 个名称含 Windows 不支持的字符，已改用可保存的名称" : "") };
         }
         catch (OperationCanceledException) { return Failure("cancelled", $"已取消；已完成 {completed} 个条目，保留已完成文件。"); }
         catch (Exception) when (ct.IsCancellationRequested) { return Failure("cancelled", $"已取消；已完成 {completed} 个条目，保留已完成文件。"); }

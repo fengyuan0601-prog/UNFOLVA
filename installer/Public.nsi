@@ -4,8 +4,8 @@
 !include "FileFunc.nsh"
 !include "x64.nsh"
 !include "WinVer.nsh"
-!define VERSION "1.1"
-!define TITLE "启匣 UNFOLVA 1.1 公开版"
+!define VERSION "1.1.1"
+!define TITLE "启匣 UNFOLVA 1.1.1 公开版"
 !define UNINSTALL "Software\Microsoft\Windows\CurrentVersion\Uninstall\UnfolvaPublic"
 !define RUNTIME_URL "https://dotnet.microsoft.com/download/dotnet/10.0"
 Name "${TITLE}"
@@ -16,7 +16,7 @@ ManifestDPIAware true
 SetFont "Microsoft YaHei UI" 10
 SetCompressor /SOLID zlib
 BrandingText "UNFOLVA · 本地处理，免费无广告"
-VIProductVersion "1.1.0.0"
+VIProductVersion "1.1.1.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${TITLE}"
 VIAddVersionKey /LANG=2052 "FileDescription" "启匣 UNFOLVA 公开版安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "${VERSION}"
@@ -43,9 +43,9 @@ Var UpgradeCommitted
 !define MUI_TEXTCOLOR "18353C"
 !define MUI_INSTFILESPAGE_COLORS "18353C F7FAF9"
 !define MUI_WELCOMEPAGE_TITLE "欢迎使用启匣公开版"
-!define MUI_WELCOMEPAGE_TEXT "本地压缩与解压 · 免费无广告$\r$\n$\r$\n安装前请关闭启匣公开版及其任务。从公开版 1.0 升级时会保留原设置、Windows 关联和可回退的旧程序文件。$\r$\n$\r$\n安装目录：$INSTDIR"
+!define MUI_WELCOMEPAGE_TEXT "本地压缩与解压 · 免费无广告$\r$\n$\r$\n安装前请关闭启匣公开版及其任务。从公开版 1.0 或 1.1 升级时会保留原设置、Windows 关联和可回退的旧程序文件。$\r$\n$\r$\n安装目录：$INSTDIR"
 !define MUI_FINISHPAGE_TITLE "启匣公开版已安装"
-!define MUI_FINISHPAGE_TEXT "从开始菜单打开“启匣 UNFOLVA 公开版”。$\r$\n$\r$\n升级时，1.0 的程序文件备份保存在安装目录旁的 UNFOLVA-Public-1.0-Backup 文件夹。"
+!define MUI_FINISHPAGE_TEXT "从开始菜单打开“启匣 UNFOLVA 公开版”。$\r$\n$\r$\n升级时，旧版程序文件备份保存在安装目录旁的 UNFOLVA-Public-<旧版本>-Backup 文件夹。"
 !insertmacro MUI_PAGE_WELCOME
 !define MUI_PAGE_HEADER_TEXT "许可说明"
 !define MUI_PAGE_HEADER_SUBTEXT "启匣源码采用 MIT。第三方组件保留各自的许可。"
@@ -110,13 +110,13 @@ Function .onInit
   ${EndIf}
   ; Fixed public-only path; ignore /D and never read a personal install path.
   StrCpy $INSTDIR "$LOCALAPPDATA\Programs\UNFOLVA-Public"
-  IfFileExists "E:\Codex\Programs\." 0 +2
-  StrCpy $INSTDIR "E:\Codex\Programs\UNFOLVA-Public"
   ReadRegStr $PreviousDir HKCU "${UNINSTALL}" "InstallLocation"
   ReadRegStr $PreviousVersion HKCU "${UNINSTALL}" "DisplayVersion"
   ${If} $PreviousDir != ""
-    ${If} $PreviousDir != "E:\Codex\Programs\UNFOLVA-Public"
-    ${AndIf} $PreviousDir != "$LOCALAPPDATA\Programs\UNFOLVA-Public"
+    ; New installs always use the profile folder. 1.0 and 1.1 could also register this
+    ; earlier fixed folder; it is accepted only as an existing registration to upgrade.
+    ${If} $PreviousDir != "$LOCALAPPDATA\Programs\UNFOLVA-Public"
+    ${AndIf} $PreviousDir != "E:\Codex\Programs\UNFOLVA-Public"
       MessageBox MB_OK|MB_ICONSTOP "现有公开版登记的目录无法验证。请先从 Windows 设置检查安装状态。" /SD IDOK
       SetErrorLevel 3
       Abort
@@ -150,17 +150,22 @@ Section "启匣公开版"
   StrCpy $UpgradeCommitted 0
   System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r0'
   ${If} $0 != -1
+    ; Only the public releases this build knows how to replace are upgraded in place.
+    ${If} $PreviousVersion != "1.0"
+    ${AndIf} $PreviousVersion != "1.1"
+      StrCpy $PreviousVersion ""
+    ${EndIf}
     ${If} $PreviousDir != $INSTDIR
-    ${OrIf} $PreviousVersion != "1.0"
+    ${OrIf} $PreviousVersion == ""
     ${OrIfNot} ${FileExists} "$INSTDIR\Unfolva.Public.exe"
       MessageBox MB_OK|MB_ICONINFORMATION "安装目录已被占用，或已安装此版本。请从 Windows 设置检查启匣公开版。" /SD IDOK
       SetErrorLevel 3
       Abort
     ${EndIf}
-    StrCpy $RollbackDir "$INSTDIR-1.0-Backup"
+    StrCpy $RollbackDir "$INSTDIR-$PreviousVersion-Backup"
     System::Call 'kernel32::GetFileAttributesW(w "$RollbackDir") i.r0'
     ${If} $0 != -1
-      MessageBox MB_OK|MB_ICONSTOP "已存在 1.0 的备份目录。请将它备份到其他位置后重试。$\r$\n$RollbackDir" /SD IDOK
+      MessageBox MB_OK|MB_ICONSTOP "已存在旧版 $PreviousVersion 的备份目录。请将它备份到其他位置后重试。$\r$\n$RollbackDir" /SD IDOK
       SetErrorLevel 3
       Abort
     ${EndIf}
@@ -254,9 +259,25 @@ Section "Uninstall"
   SetShellVarContext current
   !insertmacro CheckPublicPath
   !include "PublicIntegrationCleanup.nsh"
+  ; Explorer keeps the menu component loaded until it restarts. A loaded DLL cannot be
+  ; deleted but can be moved, so move it out of the program folder and let Windows
+  ; remove it at the next restart; the program folder itself is removed now.
+  ClearErrors
+  Delete "$INSTDIR\Unfolva.Public.Shell.dll"
+  ${If} ${FileExists} "$INSTDIR\Unfolva.Public.Shell.dll"
+    GetTempFileName $0
+    Delete "$0"
+    ClearErrors
+    Rename "$INSTDIR\Unfolva.Public.Shell.dll" "$0"
+    ${If} ${Errors}
+      Delete /REBOOTOK "$INSTDIR\Unfolva.Public.Shell.dll"
+    ${Else}
+      Delete /REBOOTOK "$0"
+    ${EndIf}
+  ${EndIf}
   !include "${UNINSTALL_FILES}"
   Delete "$INSTDIR\Uninstall-Public.exe"
-  RMDir "$INSTDIR"
+  RMDir /REBOOTOK "$INSTDIR"
   Delete "$SMPROGRAMS\启匣 UNFOLVA 公开版.lnk"
   DeleteRegKey HKCU "${UNINSTALL}"
 SectionEnd
