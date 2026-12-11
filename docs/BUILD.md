@@ -1,4 +1,4 @@
-# 构建启匣 1.1 公开版
+# 构建启匣 1.1.1 公开版
 
 准备 Windows x64、PowerShell 7、.NET SDK 10.0.404、MinGW-w64 UCRT64 的 GCC 和带 Unicode 构建工具的 NSIS。运行与验收还需要 .NET 10 Desktop Runtime x64。
 
@@ -8,4 +8,13 @@
 
 从源码目录运行 scripts/build-public.ps1，参数 Work 指定构建输出目录，Vendor 指定供应商目录，Dotnet 指向 dotnet.exe，MingwBin 指向 GCC 二进制目录，Nsis 指向 makensis.exe。build.json 记录生成的安装包、发布负载及校验值。用于替换库而随包发行的适配层可用 build-bridge.ps1 单独编译。
 
-scripts/test-public-engine.ps1 的 Payload 指向 build.json 中的发布负载，Scratch 指向全新验收目录。可选 Fixtures 指向本地 RAR 和压缩 TAR 测试样本目录。
+scripts/test-public-engine.ps1 的 Payload 指向 build.json 中的发布负载，Scratch 指向全新验收目录。可选 Fixtures 指向本地 RAR 和压缩 TAR 测试样本目录。scripts/test-audit-fixes.ps1 用同样的 Payload 与 Scratch 参数检查 1.1.1 的修复项，全部通过时退出码为 0。
+
+## 可复现构建
+
+同一提交、同一套工具版本，在不同目录和不同 `core.autocrlf` 设置下构建，得到逐字节相同的载荷与安装包：
+
+- 仓库的 `.gitattributes` 固定文本文件检出为 CRLF；
+- 构建脚本先清理 bin/obj，.NET 使用 `ContinuousIntegrationBuild` 与 `PathMap`，MinGW 去除链接时间戳、自动基址与源码路径；
+- 载荷文件和安装向导位图的修改时间统一为提交时间；
+- 版本信息附带提交号，因此需从 git 工作副本构建，脱离 git 的源码副本会得到不同的版本信息。

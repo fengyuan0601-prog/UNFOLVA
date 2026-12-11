@@ -79,6 +79,17 @@ Function HasDesktopRuntime
   done:
 FunctionEnd
 
+; A menu component that Explorer still had loaded at uninstall is parked here. A per-user
+; uninstaller cannot schedule deletion at restart (that needs administrator rights), so it
+; registers a one-time per-user RunOnce command instead, and every install or uninstall
+; also removes whatever is no longer in use.
+!define LEFTOVERS "$TEMP\Unfolva-Public-Leftovers"
+!define RUNONCE "Software\Microsoft\Windows\CurrentVersion\RunOnce"
+!macro CleanLeftovers
+  Delete "${LEFTOVERS}\*.*"
+  RMDir "${LEFTOVERS}"
+!macroend
+
 !macro CheckPublicPath
   StrCpy $7 $INSTDIR
   ${Do}
@@ -148,6 +159,7 @@ Section "启匣公开版"
   StrCpy $StageDir ""
   StrCpy $RollbackDir ""
   StrCpy $UpgradeCommitted 0
+  !insertmacro CleanLeftovers
   System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r0'
   ${If} $0 != -1
     ; Only the public releases this build knows how to replace are upgraded in place.
@@ -260,19 +272,19 @@ Section "Uninstall"
   !insertmacro CheckPublicPath
   !include "PublicIntegrationCleanup.nsh"
   ; Explorer keeps the menu component loaded until it restarts. A loaded DLL cannot be
-  ; deleted but can be moved, so move it out of the program folder and let Windows
-  ; remove it at the next restart; the program folder itself is removed now.
+  ; deleted but can be moved, so park it in the leftovers folder; the program folder
+  ; itself is removed now and the parked copy at the next sign-in.
+  !insertmacro CleanLeftovers
   ClearErrors
   Delete "$INSTDIR\Unfolva.Public.Shell.dll"
   ${If} ${FileExists} "$INSTDIR\Unfolva.Public.Shell.dll"
-    GetTempFileName $0
+    CreateDirectory "${LEFTOVERS}"
+    GetTempFileName $0 "${LEFTOVERS}"
     Delete "$0"
     ClearErrors
     Rename "$INSTDIR\Unfolva.Public.Shell.dll" "$0"
-    ${If} ${Errors}
-      Delete /REBOOTOK "$INSTDIR\Unfolva.Public.Shell.dll"
-    ${Else}
-      Delete /REBOOTOK "$0"
+    ${IfNot} ${Errors}
+      WriteRegStr HKCU "${RUNONCE}" "UnfolvaPublicCleanup" '"$SYSDIR\cmd.exe" /d /c rd /s /q "${LEFTOVERS}"'
     ${EndIf}
   ${EndIf}
   !include "${UNINSTALL_FILES}"
