@@ -646,7 +646,8 @@ public sealed partial class MainWindow : Window
         dialog.Page("系统集成");
         dialog.Note(Program.IsBrowserCandidate ? "浏览候选版 · 系统集成已停用" : "Windows 集成", false);
         IntegrationState state = IntegrationManager.Inspect();
-        var menu = new CheckBox { Content = "添加传统右键菜单", IsChecked = state.MenuOwned };
+        if (Win11Menu.Supported && !Program.IsBrowserCandidate) AddWin11MenuRow(dialog);
+        var menu = new CheckBox { Content = Win11Menu.Supported ? "在“显示更多选项”中添加传统右键菜单" : "添加右键菜单", IsChecked = state.MenuOwned };
         var openWith = new CheckBox { Content = "添加到打开方式与默认应用候选", IsChecked = state.OpenWithOwned };
         dialog.Add(menu); dialog.Add(openWith);
         menu.IsEnabled = openWith.IsEnabled = !Program.IsBrowserCandidate;
@@ -679,7 +680,6 @@ public sealed partial class MainWindow : Window
         };
         defaults.IsEnabled = !Program.IsBrowserCandidate; dialog.Add(defaults);
         dialog.Note("此按钮立即把所选格式加入打开方式，不受“应用”或“关闭”影响。随后在 Windows 设置中选择“启匣 UNFOLVA 公开版”，为 ZIP、7z 等格式确认默认应用。要移除，取消勾选“添加到打开方式与默认应用候选”后点“应用”。");
-        dialog.Note("Windows 11：启用右键菜单后，可在“显示更多选项”中找到启匣公开版。");
         dialog.Page("关于");
         dialog.Note($"{Program.AppTitle} {DisplayVersion} · IDEORIN\n本地处理 · 免费 · 无广告 · 无账号\n启匣源码 MIT · 图标 CC0\n第三方许可见安装目录中的 THIRD-PARTY-NOTICES.md。\n设置目录：{AppStorage.Path}");
         if (AppStorage.StorageStatus != null) dialog.Note(AppStorage.StorageStatus);
@@ -720,6 +720,40 @@ public sealed partial class MainWindow : Window
         }
         catch (InvalidOperationException e) { Footer.Text = "设置未保存，请检查 Windows 集成后重试。"; Info("Windows 集成未更改", e.Message); }
         await Task.CompletedTask;
+    }
+    // Windows 11 top-level menu: state line plus one button. Enabling and removing take effect at once, like the defaults button.
+    private void AddWin11MenuRow(AppDialog dialog)
+    {
+        var status = new TextBlock { FontSize = 13, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
+        var action = new Button { MinWidth = 96, VerticalAlignment = VerticalAlignment.Center };
+        void Show()
+        {
+            var current = Win11Menu.Inspect();
+            status.Text = current switch
+            {
+                Win11MenuState.Enabled => "已启用：右键文件或文件夹即可看到启匣公开版。",
+                Win11MenuState.OtherFolder => "已由另一个安装目录启用。请先在那里移除。",
+                _ => "未启用。启用时 Windows 会请求一次管理员确认。"
+            };
+            status.SetResourceReference(TextBlock.ForegroundProperty, current == Win11MenuState.Enabled ? "AccentText" : "Muted");
+            action.Content = current == Win11MenuState.Enabled ? "移除" : "启用";
+            action.IsEnabled = current != Win11MenuState.OtherFolder;
+            System.Windows.Automation.AutomationProperties.SetName(action, (current == Win11MenuState.Enabled ? "移除" : "启用") + " Windows 11 右键菜单");
+        }
+        action.Click += async (_, _) =>
+        {
+            bool enabled = Win11Menu.Inspect() == Win11MenuState.Enabled;
+            action.IsEnabled = false; action.Content = enabled ? "正在移除…" : "等待确认…";
+            int result = await Task.Run(() => enabled ? Win11Menu.Remove() : Win11Menu.Enable());
+            Show();
+            if (result == 0) Footer.Text = enabled ? "已移除 Windows 11 右键菜单。" : "已启用 Windows 11 右键菜单。";
+            else if (result == 1) Footer.Text = "未获得管理员确认，Windows 11 右键菜单保持未启用。";
+            else Info(enabled ? "未能移除右键菜单" : "未能启用右键菜单", result == 4 ? "安装目录缺少菜单组件，请重新安装启匣公开版。" : "Windows 没有完成登记，请稍后重试。现有设置未更改。");
+        };
+        Show();
+        var row = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+        DockPanel.SetDock(action, Dock.Right); row.Children.Add(action); row.Children.Add(status);
+        dialog.Field("Windows 11 右键菜单", row);
     }
     private static void OpenFolder(string path)
     {

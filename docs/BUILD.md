@@ -1,4 +1,4 @@
-# 构建启匣 1.1.2 公开版
+# 构建启匣 1.1.3 公开版
 
 准备 Windows x64、PowerShell 7、.NET SDK 10.0.404、MinGW-w64 UCRT64 的 GCC 和带 Unicode 构建工具的 NSIS。运行与验收还需要 .NET 10 Desktop Runtime x64。
 

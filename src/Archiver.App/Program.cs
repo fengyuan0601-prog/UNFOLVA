@@ -22,6 +22,11 @@ public static class Program
     [STAThread]
     public static void Main()
     {
+        // The installer and uninstaller manage the Windows 11 menu through these two switches; no window opens.
+        string[] arguments = Environment.GetCommandLineArgs().Skip(1).ToArray();
+        if (arguments is ["--enable-win11-menu"]) { Environment.Exit(Win11Menu.Enable()); return; }
+        if (arguments is ["--remove-win11-menu"]) { Environment.Exit(Win11Menu.Remove()); return; }
+        if (arguments is ["--win11-menu-state"]) { Environment.Exit(10 + (int)Win11Menu.Inspect()); return; }
         // Connect to a launching Explorer process before loading user settings
         // or constructing WPF controls. Explorer bounds its wait for the pipe.
         var startupCommand = MainWindow.ReadStartupCommandAsync(Environment.GetCommandLineArgs().Skip(1).ToArray());

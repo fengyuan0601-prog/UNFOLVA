@@ -42,6 +42,12 @@ foreach ($project in 'Archiver.Worker','Archiver.App') {
 & "$root\src\Archiver.SevenZip\build-bridge.ps1" -SourceRoot "$Vendor\7zip-source" -MingwBin $MingwBin -Output "$payload\ArchiveBridge.dll"
 & "$MingwBin\g++.exe" -shared -O2 -std=c++17 -s -static -static-libgcc -static-libstdc++ -municode "-Wl,--no-insert-timestamp" "-Wl,--disable-auto-image-base" "-ffile-prefix-map=$root=src" "-I$generated" "$root\src\Archiver.Shell\ShellCommand.cpp" -o "$payload\Unfolva.Public.Shell.dll" -lole32 -lshlwapi -luuid -lshell32 -ladvapi32
 if ($LASTEXITCODE) { throw 'Could not compile the Explorer menu' }
+# Sparse identity package for the Windows 11 context menu. It must match the hash the application checks before registering it.
+$integration=Join-Path $payload 'integration'
+New-Item -ItemType Directory -Force $integration | Out-Null
+$identityHash=& "$PSScriptRoot\build-identity.ps1" -Manifest "$root\installer\identity\AppxManifest.xml" -Output "$integration\Unfolva.Public.Identity.msix"
+$menuSource=Get-Content -LiteralPath "$root\src\Archiver.App\Win11Menu.cs" -Raw
+if ($menuSource -notmatch 'PackageSha256 = "([0-9A-F]{64})"' -or $Matches[1] -ne $identityHash) { throw "Identity package hash $identityHash does not match Win11Menu.PackageSha256" }
 Copy-Item -LiteralPath "$Vendor\7z.exe","$Vendor\7z.dll" -Destination $engine
 Copy-Item -LiteralPath "$Vendor\7z2606-src.7z" -Destination $source
 Copy-Item -LiteralPath "$root\src\Archiver.SevenZip\ArchiveBridge.cpp","$root\src\Archiver.SevenZip\build-bridge.ps1" -Destination $bridge
@@ -72,7 +78,7 @@ if ($LASTEXITCODE -eq 0 -and $commitTime -match '^\d+$') { $stamp=[DateTimeOffse
 Get-ChildItem $payload -Recurse -Force | ForEach-Object { $_.LastWriteTimeUtc=$stamp }
 # The wizard bitmaps are embedded as files too; their checkout time would otherwise differ per clone.
 Get-Item -LiteralPath "$root\assets\installer-header.bmp","$root\assets\installer-sidebar.bmp" | ForEach-Object { $_.LastWriteTimeUtc=$stamp }
-$setup=Join-Path $Work 'Unfolva-1.1.2-Public-Setup.exe'
+$setup=Join-Path $Work 'Unfolva-1.1.3-Public-Setup.exe'
 & $Nsis "/DPAYLOAD_DIR=$payload" "/DOUTPUT_FILE=$setup" "/DUNINSTALL_FILES=$Work\uninstall-files.nsh" "/DOPEN_WITH_EXTENSIONS=$Work\open-with-extensions.nsh" "$root\installer\Public.nsi"
 if ($LASTEXITCODE) { throw 'Public installer compilation failed' }
 [pscustomobject]@{setup=$setup;payload=$payload;sha256=(Get-FileHash -LiteralPath $setup).Hash} |
