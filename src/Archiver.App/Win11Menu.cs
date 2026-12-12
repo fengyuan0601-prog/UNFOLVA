@@ -62,7 +62,7 @@ try {{
     Copy-Item -LiteralPath {Quote(package)} -Destination $copy
     if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne {Quote(PackageSha256)}) {{ exit 4 }}
     Add-AppxPackage -Path $copy -ExternalLocation $install -AllowUnsigned -ForceUpdateFromAnyVersion
-  }} finally {{ Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }}
+  }} finally {{ try {{ [IO.Directory]::Delete($dir, $true) }} catch {{ }} }}
   exit 0
 }} catch {{ exit 5 }}";
         try
