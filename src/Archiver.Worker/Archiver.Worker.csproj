@@ -1,4 +1,4 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup><OutputType>Exe</OutputType><AssemblyName>Unfolva.Public.Worker</AssemblyName></PropertyGroup>
+  <PropertyGroup><OutputType>Exe</OutputType><AssemblyName>Unfolva.Public.Worker</AssemblyName><TieredPGO>false</TieredPGO></PropertyGroup>
   <ItemGroup><ProjectReference Include="..\Archiver.Core\Archiver.Core.csproj"/></ItemGroup>
 </Project>

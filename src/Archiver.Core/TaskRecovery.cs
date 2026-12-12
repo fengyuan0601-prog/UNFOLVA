@@ -9,7 +9,7 @@ namespace Ideorin.Archiver.Core;
 /// <summary>Records only task-owned objects, before their payload is written.</summary>
 public sealed class TaskRecovery : IDisposable
 {
-    private sealed record Entry(string Path, string Identity, bool Directory, string? EncoderName);
+    internal sealed record Entry(string Path, string Identity, bool Directory, string? EncoderName);
     private readonly string id = Guid.NewGuid().ToString("N");
     private FileStream? journal;
     private string? journalRoot;
@@ -34,6 +34,22 @@ public sealed class TaskRecovery : IDisposable
     internal long TrackFile(string path, FileStream stream) =>
         Append(new(path, SafeOutput.RecoveryIdentity(stream.SafeFileHandle), false, null));
 
+    /// <summary>Identity recorded for a temporary name reserved before the file exists. The name carries 128 random
+    /// bits, so a file found under it belongs to this task; recovery still refuses links and reparse points.</summary>
+    internal const string PlannedIdentity = "planned";
+
+    /// <summary>Reserves several temporary names with one durable journal write, before any of them is created.</summary>
+    internal long PlanFiles(IReadOnlyCollection<string> paths)
+    {
+        EnsureJournal();
+        long offset = journal!.Seek(0, SeekOrigin.End);
+        var text = new StringBuilder();
+        foreach (var path in paths) text.Append(JsonSerializer.Serialize(new Entry(path, PlannedIdentity, false, null), RecoveryContext.Default.Entry)).Append('\n');
+        journal.Write(Encoding.UTF8.GetBytes(text.ToString()));
+        journal.Flush(flushToDisk: true);
+        return offset;
+    }
+
     internal void MarkCommitted(long offset)
     {
         try
@@ -48,7 +64,7 @@ public sealed class TaskRecovery : IDisposable
     {
         EnsureJournal();
         long offset = journal!.Seek(0, SeekOrigin.End);
-        journal!.Write(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(entry) + "\n"));
+        journal!.Write(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(entry, RecoveryContext.Default.Entry) + "\n"));
         journal.Flush(flushToDisk: true);
         return offset;
     }
@@ -129,7 +145,7 @@ public sealed class TaskRecovery : IDisposable
         {
             try
             {
-                if (JsonSerializer.Deserialize<Entry>(line) is not { } item || !IsTracked(item, stage))
+                if (JsonSerializer.Deserialize(line, RecoveryContext.Default.Entry) is not { } item || !IsTracked(item, stage))
                 {
                     complete = false;
                     continue;
@@ -166,3 +182,7 @@ public sealed class TaskRecovery : IDisposable
     private static bool CleanupFailure(Exception ex) =>
         ex is IOException or UnauthorizedAccessException or ArchiveProblem or JsonException or ArgumentException;
 }
+
+/// <summary>Journal records keep the reflection-based format; only the metadata is generated at build time.</summary>
+[System.Text.Json.Serialization.JsonSerializable(typeof(TaskRecovery.Entry))]
+internal sealed partial class RecoveryContext : System.Text.Json.Serialization.JsonSerializerContext;

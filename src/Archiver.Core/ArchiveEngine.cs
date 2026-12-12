@@ -4,6 +4,10 @@ using System.Security.Cryptography;
 
 namespace Ideorin.Archiver.Core;
 
+/// <summary>A finished, verified file waiting in a commit group, with the pinned parent it is committed in.</summary>
+internal sealed record GroupFile(FileStream Stream, string Temp, string Target, DateTime? Modified, string Key, long Size,
+    Microsoft.Win32.SafeHandles.SafeFileHandle ParentDirectory, string ParentPath);
+
 public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnostic = null)
 {
     public WorkerEvent Execute(ArchiveRequest request, Action<WorkerEvent> emit, CancellationToken ct)
@@ -81,10 +85,126 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
             }
             currentEntry = null; currentEntryId = null;
             FileStream? tempStream = null;
-            string? target = null, temp = null;
-            long recoveryOffset = 0, current = 0, lastReport = 0;
+            string? target = null, temp = null, resolved = null;
+            long current = 0, lastReport = 0;
             ArchiveItem active = default!;
             bool skip = false;
+            // Group commit, pipelined. Temporary names for a group's files are reserved in a recovery journal with one
+            // durable write before any of them is created, so recovery still finds every temporary file after a crash.
+            // A finished group is committed on a background thread while the next group is extracted: its files are
+            // checked, made durable together with one storage cache flush, and only then renamed in archive order, so
+            // a committed name never points at unflushed contents. Two journals alternate between the group being
+            // collected and the group being committed, so each journal is truncated once its own group is committed.
+            // The committing thread touches neither journal nor the pinned-directory table.
+            const int GroupFiles = 256;
+            const long GroupMilliseconds = 1000; // keeps the completed count and cancellation responsive
+            const long GroupBytes = 64L * 1024 * 1024;
+            int[] order = items.Where(e => !e.Directory).Select(e => e.Id).ToArray();
+            var position = new Dictionary<int, int>(order.Length);
+            for (int k = 0; k < order.Length; k++) position[order[k]] = k;
+            var gate = new object(); // guards bytes, completed and skipped, and orders events
+            using var spareJournal = new TaskRecovery();
+            var journals = new[] { recovery, spareJournal };
+            var planOffsets = new long?[2];
+            int journalIndex = 0;
+            var planned = new Dictionary<int, string>();
+            var pending = new List<GroupFile>();
+            var pendingNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            long pendingBytes = 0, groupStarted = 0, queuedBytes = 0; // main thread only
+            Task? inFlight = null;
+            int inFlightJournal = -1;
+            var inFlightNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            // Free space is read once per group; files written since are subtracted, and a low reading is rechecked.
+            long freeSpace = -1, writtenSinceFree = 0;
+            bool HasRoom(string path, long need)
+            {
+                if (freeSpace >= 0 && freeSpace - writtenSinceFree >= need) return true;
+                freeSpace = new DriveInfo(Path.GetPathRoot(path)!).AvailableFreeSpace; writtenSinceFree = 0;
+                return freeSpace >= need;
+            }
+            bool overwrite = request.Conflict == ConflictPolicy.Overwrite;
+            void Plan(int id)
+            {
+                planned.Clear();
+                var names = new List<string>();
+                int start = position.TryGetValue(id, out int found) ? found : -1;
+                for (int k = Math.Max(start, 0); names.Count < GroupFiles && (start < 0 ? names.Count == 0 : k < order.Length); k++)
+                {
+                    int next = start < 0 ? id : order[k];
+                    string name = Path.Combine(Path.GetDirectoryName(output.Resolve(entries[next].Key))!, ".ideorin-" + Guid.NewGuid().ToString("N") + ".partial");
+                    planned[next] = name; names.Add(name);
+                }
+                long offset = journals[journalIndex].PlanFiles(names);
+                planOffsets[journalIndex] ??= offset;
+            }
+            // Runs on the committing thread (or the main thread when settling). Uses only what the group carries.
+            void CommitGroup(List<GroupFile> group)
+            {
+                int index = 0;
+                try
+                {
+                    try { SafeOutput.FlushGroup(group.Select(p => (p.Stream, p.Temp, p.Target, p.Modified, p.ParentDirectory, p.ParentPath)).ToList(), zoneIdentifier); }
+                    catch (AggregateException ex) when (ex.InnerExceptions.Count > 0)
+                    {
+                        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.InnerExceptions.FirstOrDefault(e => e is ArchiveProblem) ?? ex.InnerExceptions[0]).Throw();
+                    }
+                    for (; index < group.Count; index++)
+                    {
+                        var p = group[index];
+                        // Without overwrite the rename refuses any existing name, so only overwrite needs this check.
+                        if (overwrite && File.Exists(p.Target)) SafeOutput.RejectReparse(p.Target);
+                        SafeOutput.CommitGroupFile(p.Stream, p.Target, overwrite);
+                        p.Stream.Dispose();
+                        lock (gate)
+                        {
+                            bytes = checked(bytes + p.Size);
+                            completed++;
+                            emit(new() { Message = p.Key, Bytes = Math.Max(bytes, Interlocked.Read(ref queuedBytes)), Completed = completed, Skipped = skipped, Path = p.Target });
+                        }
+                    }
+                }
+                finally
+                {
+                    for (; index < group.Count; index++) group[index].Stream.Dispose(); // left for recovery cleanup
+                }
+            }
+            // Waits for the group being committed. On success its journal records go: every name in them is committed
+            // or was never created.
+            void AwaitInFlight(bool releaseJournal = true)
+            {
+                if (inFlight == null) return;
+                var task = inFlight; inFlight = null;
+                try { task.GetAwaiter().GetResult(); }
+                finally { inFlightNames.Clear(); freeSpace = -1; }
+                if (releaseJournal && planOffsets[inFlightJournal] is long first) { journals[inFlightJournal].MarkCommitted(first); planOffsets[inFlightJournal] = null; }
+            }
+            // Hands the collected group to the committing thread and starts the next group in the other journal.
+            void Dispatch()
+            {
+                if (pending.Count == 0) return;
+                AwaitInFlight();
+                var group = pending;
+                pending = new List<GroupFile>();
+                (inFlightNames, pendingNames) = (pendingNames, inFlightNames);
+                pendingBytes = 0;
+                planned.Clear(); // names reserved but not used belong to the dispatched group's journal
+                inFlightJournal = journalIndex;
+                journalIndex ^= 1;
+                inFlight = Task.Run(() => CommitGroup(group));
+            }
+            // Commits everything finished so far before returning: used when a later name depends on what is on disk.
+            void Settle(bool releaseJournal = true)
+            {
+                AwaitInFlight(releaseJournal);
+                if (pending.Count == 0) return;
+                var group = pending;
+                pending = new List<GroupFile>(); pendingNames.Clear(); pendingBytes = 0;
+                planned.Clear();
+                try { CommitGroup(group); }
+                finally { freeSpace = -1; }
+                if (releaseJournal && planOffsets[journalIndex] is long first) { journals[journalIndex].MarkCommitted(first); planOffsets[journalIndex] = null; }
+            }
+            bool Waiting(string name) => pendingNames.Contains(name) || inFlightNames.Contains(name);
             void Begin(int id)
             {
                 active = entries[id];
@@ -92,20 +212,30 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
                 current = 0;
                 skip = false;
                 if (testing) return;
-                target = output.Resolve(active.Key);
+                target = resolved = output.Resolve(active.Key);
                 output.PinDirectory(Path.GetDirectoryName(target)!);
-                if (File.Exists(target) || Directory.Exists(target))
+                // A name a waiting file will take must exist on disk before the usual conflict checks run.
+                if (Waiting(resolved)) Settle();
+                if (SafeOutput.PathExists(target))
                 {
                     SafeOutput.RejectReparse(target);
                     if (request.Conflict == ConflictPolicy.Skip) { skip = true; return; }
-                    if (request.Conflict == ConflictPolicy.Rename) target = SafeOutput.Rename(target);
+                    if (request.Conflict == ConflictPolicy.Rename)
+                    {
+                        target = SafeOutput.Rename(target);
+                        if (Waiting(target)) { Settle(); target = SafeOutput.Rename(resolved); }
+                    }
                     else if (Directory.Exists(target)) throw new IOException("同名目录不能被文件覆盖。");
                 }
-                if (new DriveInfo(Path.GetPathRoot(target)!).AvailableFreeSpace < Math.Max(1_048_576, active.Size))
+                if (!HasRoom(target, Math.Max(1_048_576, active.Size)))
                     throw new ArchiveProblem("disk-full", "目标磁盘剩余空间不足。");
-                temp = Path.Combine(Path.GetDirectoryName(target)!, ".ideorin-" + Guid.NewGuid().ToString("N") + ".partial");
-                tempStream = output.CreateTemporaryFile(temp);
-                recoveryOffset = recovery.TrackFile(temp, tempStream);
+                if (!planned.Remove(id, out temp) ||
+                    !string.Equals(Path.GetDirectoryName(temp), Path.GetDirectoryName(target), StringComparison.OrdinalIgnoreCase))
+                {
+                    Plan(id);
+                    planned.Remove(id, out temp);
+                }
+                tempStream = output.CreateTemporaryFile(temp!);
             }
             void Write(ReadOnlySpan<byte> chunk)
             {
@@ -113,14 +243,14 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
                 current = checked(current + chunk.Length);
                 if (active.Size >= 0 && current > active.Size)
                     throw new ArchiveProblem("integrity", "解压数据超过条目声明的长度。");
-                if (checked(bytes + current) > request.MaxBytes)
+                if (checked(queuedBytes + current) > request.MaxBytes)
                     throw new ArchiveProblem("limit", "实际解压数据已达到本次任务的安全限额。");
                 tempStream?.Write(chunk);
                 long now = Environment.TickCount64;
                 if (now - lastReport > 120)
                 {
                     lastReport = now;
-                    emit(new() { Message = active.Key, Bytes = bytes + current, Completed = completed, Skipped = skipped });
+                    lock (gate) emit(new() { Message = active.Key, Bytes = queuedBytes + current, Completed = completed, Skipped = skipped });
                 }
             }
             unsafe void WriteNative(nint buffer, int length) => Write(new ReadOnlySpan<byte>((void*)buffer, length));
@@ -128,24 +258,33 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
             {
                 ct.ThrowIfCancellationRequested();
                 if (active.Size >= 0 && current != active.Size) throw new ArchiveProblem("integrity", "解压长度校验失败。");
+                Interlocked.Add(ref queuedBytes, current);
                 if (tempStream != null)
                 {
                     tempStream.Flush();
-                    if (zoneIdentifier != null) output.WriteZoneIdentifier(temp!, zoneIdentifier);
-                    if (File.Exists(target)) SafeOutput.RejectReparse(target!);
-                    output.CommitFile(tempStream, temp!, target!, request.Conflict == ConflictPolicy.Overwrite, active.Modified);
-                    recovery.MarkCommitted(recoveryOffset);
-                    tempStream.Dispose();
+                    if (pending.Count == 0) groupStarted = Environment.TickCount64;
+                    writtenSinceFree += current;
+                    var (parentDirectory, parentPath) = output.CommitParent(temp!);
+                    pending.Add(new(tempStream, temp!, target!, active.Modified, active.Key, current, parentDirectory, parentPath));
+                    pendingNames.Add(resolved!); pendingNames.Add(target!);
+                    pendingBytes = checked(pendingBytes + current);
                     tempStream = null;
+                    if (pending.Count >= GroupFiles || pendingBytes >= GroupBytes || Environment.TickCount64 - groupStarted >= GroupMilliseconds) Dispatch();
                 }
-                bytes = checked(bytes + current);
-                if (skip) skipped++; else completed++;
-                emit(new() { Message = active.Key, Bytes = bytes, Completed = completed, Skipped = skipped, Path = testing || skip ? null : target, VerifiedEntryId = testing ? active.Id : null });
+                else
+                {
+                    lock (gate)
+                    {
+                        bytes = checked(bytes + current);
+                        if (skip) skipped++; else completed++;
+                        emit(new() { Message = active.Key, Bytes = queuedBytes, Completed = completed, Skipped = skipped, Path = null, VerifiedEntryId = testing ? active.Id : null });
+                    }
+                }
                 currentEntry = null; currentEntryId = null;
             }
             try
             {
-                if (archive != null) archive.Extract(items.Where(e => !e.Directory).Select(e => e.Id).ToArray(), Begin, WriteNative, Finish);
+                if (archive != null) archive.Extract(order, Begin, WriteNative, Finish);
                 else
                 {
                     Begin(0);
@@ -154,8 +293,22 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
                     while ((read = source.DecodedStream!.Read(buffer)) != 0) Write(buffer.AsSpan(0, read));
                     Finish();
                 }
+                Settle();
             }
-            finally { tempStream?.Dispose(); }
+            catch
+            {
+                // As before, files finished and verified before a failure or cancellation are kept.
+                tempStream?.Dispose(); tempStream = null;
+                try { AwaitInFlight(releaseJournal: false); } catch (Exception ex) when (ex is IOException or ArchiveProblem or UnauthorizedAccessException) { }
+                try { Settle(releaseJournal: false); } catch (Exception ex) when (ex is IOException or ArchiveProblem or UnauthorizedAccessException) { }
+                throw;
+            }
+            finally
+            {
+                tempStream?.Dispose();
+                try { inFlight?.Wait(); } catch (AggregateException) { }
+                foreach (var p in pending) p.Stream.Dispose();
+            }
             return new() { Kind = "result", Success = true, Path = testing ? path : root, Bytes = bytes, Completed = completed, Skipped = skipped,
                 Message = $"{(testing ? "校验完成" : "解压完成")}：{completed:N0} 个条目，跳过 {skipped:N0} 个"
                     + (renamedEntries > 0 && !testing ? $"；{renamedEntries:N0} 个名称含 Windows 不支持的字符，已改用可保存的名称" : "") };

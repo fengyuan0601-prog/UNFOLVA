@@ -16,6 +16,9 @@ public sealed class SafeOutput : IDisposable
     {
         public SafeFileHandle Directory { get; } = directory;
         public SafeFileHandle? Guard { get; set; }
+        /// <summary>Final path of the held directory. Held directory handles deny delete, so neither this directory
+        /// nor any held ancestor can be renamed or moved while the pin exists; the value cannot go stale.</summary>
+        public string? FinalPath { get; set; }
         public string? GuardPath { get; set; }
         public void Dispose() { Guard?.Dispose(); Directory.Dispose(); }
     }
@@ -230,7 +233,8 @@ public sealed class SafeOutput : IDisposable
             }
             using var entry = OpenRelative(parentHandle, name, 0x00110080, 0, 1, directory ? 0x00200021u : 0x00200060u, 0);
             ValidateLocation(entry, parentHandle, name);
-            if (RecoveryIdentity(entry) == identity) MarkForDeletion(entry);
+            string actual = RecoveryIdentity(entry); // refuses reparse points and files with other links
+            if (actual == identity || (!directory && identity == TaskRecovery.PlannedIdentity)) MarkForDeletion(entry);
         }
         catch (IOException ex) when (Missing(ex)) { }
     }
@@ -264,6 +268,49 @@ public sealed class SafeOutput : IDisposable
         }
     }
 
+    /// <summary>
+    /// Checks a group of finished temporary files for commit and makes them durable with one storage cache flush.
+    /// For every file (in parallel) the origin marker, if any, is written, the commit checks run and the modification time is set, and the marker stream and the file are sent to the device without a
+    /// cache flush (FLUSH_FLAGS_NO_SYNC); one full flush then flushes the device cache that holds all of those
+    /// completed writes. Where NO_SYNC is unavailable, that file gets a full flush of its own.
+    /// </summary>
+    internal static void FlushGroup(IReadOnlyList<(FileStream Stream, string Temp, string Target, DateTime? Modified, SafeFileHandle ParentDirectory, string ParentPath)> files, byte[]? zoneIdentifier)
+    {
+        if (files.Count == 0) return;
+        static void Send(FileStream stream)
+        {
+            stream.Flush(flushToDisk: false);
+            if (NtFlushBuffersFileEx(stream.SafeFileHandle, 2 /* FLUSH_FLAGS_NO_SYNC */, IntPtr.Zero, 0, out _) < 0) stream.Flush(flushToDisk: true);
+        }
+        // Each file carries its pinned parent, so this may run while the caller pins other directories.
+        Parallel.ForEach(files, new ParallelOptions { MaxDegreeOfParallelism = 16 }, file =>
+        {
+            // The marker goes first, as in a single-file commit: closing the marker stream updates the file's modification
+            // time, so the time from the archive is set afterwards by the commit checks.
+            if (zoneIdentifier != null)
+            {
+                try
+                {
+                    using var handle = OpenRelative(file.ParentDirectory, Path.GetFileName(file.Temp), 0x40100080, 7, 2, 0x00200060, 0, zoneStream: true);
+                    RejectReparse(handle);
+                    using var zone = new FileStream(handle, FileAccess.Write);
+                    zone.Write(zoneIdentifier);
+                    Send(zone);
+                }
+                catch (IOException)
+                {
+                    throw new ArchiveProblem("origin-marker", "目标无法保留压缩包的 Windows 来源标记。请换用支持来源标记的 NTFS 目录后重试。");
+                }
+            }
+            CheckForCommitIn(file.Stream.SafeFileHandle, Path.GetFullPath(file.Temp), Path.GetFullPath(file.Target), file.ParentPath, file.Modified);
+            Send(file.Stream);
+        });
+        files[^1].Stream.Flush(flushToDisk: true);
+    }
+
+    /// <summary>One attribute query in place of File.Exists followed by Directory.Exists.</summary>
+    internal static bool PathExists(string path) => GetFileAttributesW(path) != uint.MaxValue;
+
     internal void WriteZoneIdentifier(string temporaryPath, byte[] data)
     {
         string parent = Path.GetDirectoryName(temporaryPath)!;
@@ -286,18 +333,48 @@ public sealed class SafeOutput : IDisposable
         source.Flush(flushToDisk: true);
         CommitHandle(source.SafeFileHandle, Path.GetFullPath(sourcePath), Path.GetFullPath(target), overwrite, modified);
     }
+
+    /// <summary>Commits a temporary file whose contents the caller has already flushed to disk.</summary>
+    internal void CommitFlushedFile(FileStream source, string sourcePath, string target, bool overwrite, DateTime? modified = null)
+        => CommitHandle(source.SafeFileHandle, Path.GetFullPath(sourcePath), Path.GetFullPath(target), overwrite, modified);
+
+    /// <summary>Renames a file that <see cref="FlushGroup"/> has checked and made durable.</summary>
+    internal static void CommitGroupFile(FileStream source, string target, bool overwrite)
+        => RenameChecked(source.SafeFileHandle, Path.GetFullPath(target), overwrite);
     private void CommitHandle(SafeFileHandle file, string source, string target, bool overwrite, DateTime? modified)
+    {
+        PinDirectory(Path.GetDirectoryName(target)!);
+        CheckForCommit(file, source, target, modified);
+        RenameChecked(file, target, overwrite);
+    }
+    /// <summary>The checks a commit runs before its rename. Reads the pinned-directory table only; the target's
+    /// directory must already be pinned. The temporary file is held open without sharing, so no other program can
+    /// open it to link, move or convert it between these checks and the rename.</summary>
+    private void CheckForCommit(SafeFileHandle file, string source, string target, DateTime? modified)
+        => CheckForCommitIn(file, source, target, CommitParent(source).FinalPath, modified);
+    /// <summary>The pinned parent directory of a temporary file and its final path, for a commit that may run on
+    /// another thread. Call on the thread that pins directories; the pin lives until this scope is disposed.</summary>
+    internal (SafeFileHandle Directory, string FinalPath) CommitParent(string temporaryPath)
+    {
+        string parent = Path.GetDirectoryName(Path.GetFullPath(temporaryPath))!;
+        if (!held.TryGetValue(parent, out var parentPin) || parentPin.Guard == null)
+            throw new ArchiveProblem("unsafe-path", "输出目录未被锁定，已停止提交。");
+        return (parentPin.Directory, parentPin.FinalPath ??= FinalPath(parentPin.Directory).TrimEnd('\\'));
+    }
+    private static void CheckForCommitIn(SafeFileHandle file, string source, string target, string parentPath, DateTime? modified)
     {
         string parent = Path.GetDirectoryName(target)!;
         if (!string.Equals(Path.GetDirectoryName(source), parent, StringComparison.OrdinalIgnoreCase))
             throw new ArchiveProblem("unsafe-path", "文件提交必须在同一目标目录内完成。");
         SafeOutput.Normalize(Path.GetFileName(target));
-        PinDirectory(parent);
         RejectReparse(file);
         if (!GetFileInformationByHandle(file, out var info)) throw NativeError(Marshal.GetLastWin32Error());
         if (info.NumberOfLinks != 1) throw new ArchiveProblem("unsafe-link", "临时文件被替换为硬链接，已停止提交。");
-        ValidateLocation(file, held[parent].Directory, Path.GetFileName(source));
+        ValidateLocation(file, parentPath, Path.GetFileName(source));
         if (modified is DateTime time && time.Year >= 1601) File.SetLastWriteTime(file, time);
+    }
+    private static void RenameChecked(SafeFileHandle file, string target, bool overwrite)
+    {
         // A same-directory simple-name rename does not reopen the parent for write.
         // Absolute-path MoveFileEx would conflict with the directory's mutation lock.
         byte[] name = Encoding.Unicode.GetBytes(Path.GetFileName(target));
@@ -311,8 +388,10 @@ public sealed class SafeOutput : IDisposable
         if (status < 0) throw NativeError((int)RtlNtStatusToDosError(status));
     }
     private static void ValidateLocation(SafeFileHandle file, SafeFileHandle parent, string name)
+        => ValidateLocation(file, FinalPath(parent).TrimEnd('\\'), name);
+    private static void ValidateLocation(SafeFileHandle file, string actualParent, string name)
     {
-        string actual = FinalPath(file), actualParent = FinalPath(parent).TrimEnd('\\');
+        string actual = FinalPath(file);
         if (!string.Equals(Path.GetDirectoryName(actual)?.TrimEnd('\\'), actualParent, StringComparison.OrdinalIgnoreCase) ||
             !string.Equals(Path.GetFileName(actual), name, StringComparison.OrdinalIgnoreCase))
             throw new ArchiveProblem("unsafe-path", "文件句柄不属于本次锁定的目录。");
@@ -405,5 +484,8 @@ public sealed class SafeOutput : IDisposable
     [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass, out AttributeTagInformation info, uint length);
     [DllImport("ntdll.dll")] private static extern int NtSetInformationFile(SafeFileHandle file, out IoStatus status, byte[] info, uint length, int infoClass);
+    [DllImport("ntdll.dll")] private static extern int NtFlushBuffersFileEx(SafeFileHandle file, uint flags, IntPtr parameters, uint parametersSize, out IoStatus status);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern uint GetFileAttributesW(string path);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path, uint length, uint flags);
 }

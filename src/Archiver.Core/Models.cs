@@ -1,25 +1,27 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 
 namespace Ideorin.Archiver.Core;
 
 public enum ConflictPolicy { Skip, Rename, Overwrite }
+// Settable rather than init-only: build-time JSON metadata then keeps the defaults of properties a request leaves out.
 public sealed record ArchiveRequest
 {
-    public string Operation { get; init; } = "list";
-    public string Archive { get; init; } = "";
-    public string Destination { get; init; } = "";
-    public string[] Sources { get; init; } = [];
-    public string Format { get; init; } = "zip";
-    public string? Password { get; init; }
-    public int Level { get; init; } = 5;
-    public bool EncryptHeaders { get; init; } = true;
-    public int? CodePage { get; init; }
-    public int[]? Selected { get; init; }
-    public string? ExpectedArchiveStamp { get; init; }
-    public ConflictPolicy Conflict { get; init; } = ConflictPolicy.Rename;
-    public long MaxBytes { get; init; } = 100L * 1024 * 1024 * 1024;
-    public int MaxEntries { get; init; } = 1_000_000;
+    public string Operation { get; set; } = "list";
+    public string Archive { get; set; } = "";
+    public string Destination { get; set; } = "";
+    public string[] Sources { get; set; } = [];
+    public string Format { get; set; } = "zip";
+    public string? Password { get; set; }
+    public int Level { get; set; } = 5;
+    public bool EncryptHeaders { get; set; } = true;
+    public int? CodePage { get; set; }
+    public int[]? Selected { get; set; }
+    public string? ExpectedArchiveStamp { get; set; }
+    public ConflictPolicy Conflict { get; set; } = ConflictPolicy.Rename;
+    public long MaxBytes { get; set; } = 100L * 1024 * 1024 * 1024;
+    public int MaxEntries { get; set; } = 1_000_000;
 }
 public sealed record ArchiveItem(int Id, string Key, long Size, long PackedSize, bool Directory,
     bool Encrypted, DateTime? Modified, bool Link)
@@ -53,7 +55,18 @@ public sealed record WorkerEvent
 }
 public static class Protocol
 {
-    public static readonly JsonSerializerOptions Json = new() { Converters = { new JsonStringEnumConverter() } };
+    // Contract metadata is generated at build time, so a new worker process does not build it by reflection before
+    // it can read its request. The reflection resolver stays as a fallback; the JSON text is unchanged.
+    public static readonly JsonSerializerOptions Json = new()
+    {
+        Converters = { new JsonStringEnumConverter() },
+        TypeInfoResolver = JsonTypeInfoResolver.Combine(ProtocolContext.Default, new DefaultJsonTypeInfoResolver())
+    };
+}
+[JsonSerializable(typeof(ArchiveRequest))]
+[JsonSerializable(typeof(WorkerEvent))]
+internal sealed partial class ProtocolContext : JsonSerializerContext
+{
 }
 public static class Display
 {

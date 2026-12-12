@@ -14,6 +14,8 @@
     <SelfContained>false</SelfContained>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <NuGetAudit>true</NuGetAudit>
+    <!-- Precompiled code: each archive task starts a new worker process, so start-up JIT is paid on every task. -->
+    <PublishReadyToRun>true</PublishReadyToRun>
   </PropertyGroup>
   <PropertyGroup Condition="'$(SelfContained)' == 'false'">
     <AppHostDotNetSearch>EnvironmentVariable;Global</AppHostDotNetSearch>
