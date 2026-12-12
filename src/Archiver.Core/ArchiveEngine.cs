@@ -5,7 +5,7 @@ using System.Security.Cryptography;
 namespace Ideorin.Archiver.Core;
 
 /// <summary>A finished, verified file waiting in a commit group, with the pinned parent it is committed in.</summary>
-internal sealed record GroupFile(FileStream Stream, string Temp, string Target, DateTime? Modified, string Key, long Size,
+internal sealed record GroupFile(int Id, FileStream Stream, string Temp, string Target, DateTime? Modified, string Key, long Size,
     Microsoft.Win32.SafeHandles.SafeFileHandle ParentDirectory, string ParentPath);
 
 public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnostic = null)
@@ -23,9 +23,10 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
             if (request.MaxBytes <= 0 || request.MaxEntries <= 0) throw new ArchiveProblem("limit", "安全限额必须大于零。");
             if (request.Operation == "create") return Create(request, emit, ct, recovery);
             var path = VolumeSet.Resolve(request.Archive);
-            using var source = ArchiveSource.Open(path, request.MaxBytes, request.MaxEntries, enginePath, emit, ct, recovery);
+            // Integrity tests always decode the source again rather than reuse an earlier decoding.
+            using var source = ArchiveSource.Open(path, request.MaxBytes, request.MaxEntries, enginePath, emit, ct, recovery, reuseDecoded: request.Operation != "test");
             using var archive = source.SingleFile is null ? source.OpenArchive(request, enginePath, ct) : null;
-            string? stamp = request.Operation == "list" || request.ExpectedArchiveStamp != null ? source.GetStamp() : null;
+            string? stamp = request.Operation is "list" or "extract" || request.ExpectedArchiveStamp != null ? source.GetStamp() : null;
             if (request.ExpectedArchiveStamp != null && !string.Equals(stamp, request.ExpectedArchiveStamp, StringComparison.Ordinal))
                 throw new ArchiveProblem("archive-changed", "压缩包或分卷自浏览后已更改。请重新打开压缩包，核对内容后重试。");
             int count = archive?.Count ?? 1;
@@ -61,6 +62,9 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
             if (selected != null && (selected.Count == 0 || selected.Any(i => i < 0 || i >= entries.Length || IsRoot(entries[i]))))
                 throw new ArchiveProblem("selection", "请选择压缩包中的有效条目。");
             var items = entries.Where(e => !IsRoot(e) && (selected == null || selected.Contains(e.Id))).ToArray();
+            var done = request.Done?.ToHashSet();
+            if (done != null && (testing || request.ExpectedArchiveStamp == null || done.Any(i => i < 0 || i >= entries.Length)))
+                throw new ArchiveProblem("request", "续做请求无效。");
             long declaredForOperation = archive?.Solid == true
                 ? declared : items.Aggregate(0L, (sum, e) => checked(sum + Math.Max(0, e.Size)));
             if (declaredForOperation > request.MaxBytes) throw new ArchiveProblem("limit", "声明的解压体积超过本次安全限额，可在解压对话框调整。");
@@ -74,6 +78,8 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
                 if (changed) { renamedEntries++; items[i] = entries[item.Id] = item with { Key = mapped }; }
             }
             currentEntry = null; currentEntryId = null;
+            // The stamp lets a retry of this task skip what this attempt writes.
+            if (!testing) emit(new() { Message = "正在解压…", ArchiveStamp = stamp });
             byte[]? zoneIdentifier = testing ? null : source.GetZoneIdentifier();
             using var output = new SafeOutput(root);
             foreach (var directory in items.Where(e => e.Directory))
@@ -99,7 +105,8 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
             const int GroupFiles = 256;
             const long GroupMilliseconds = 1000; // keeps the completed count and cancellation responsive
             const long GroupBytes = 64L * 1024 * 1024;
-            int[] order = items.Where(e => !e.Directory).Select(e => e.Id).ToArray();
+            int[] order = items.Where(e => !e.Directory && done?.Contains(e.Id) != true).Select(e => e.Id).ToArray();
+            completed += items.Count(e => !e.Directory && done?.Contains(e.Id) == true); // written by an earlier attempt
             var position = new Dictionary<int, int>(order.Length);
             for (int k = 0; k < order.Length; k++) position[order[k]] = k;
             var gate = new object(); // guards bytes, completed and skipped, and orders events
@@ -159,7 +166,7 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
                         {
                             bytes = checked(bytes + p.Size);
                             completed++;
-                            emit(new() { Message = p.Key, Bytes = Math.Max(bytes, Interlocked.Read(ref queuedBytes)), Completed = completed, Skipped = skipped, Path = p.Target });
+                            emit(new() { Message = p.Key, Bytes = Math.Max(bytes, Interlocked.Read(ref queuedBytes)), Completed = completed, Skipped = skipped, Path = p.Target, CommittedEntryId = p.Id });
                         }
                     }
                 }
@@ -265,7 +272,7 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
                     if (pending.Count == 0) groupStarted = Environment.TickCount64;
                     writtenSinceFree += current;
                     var (parentDirectory, parentPath) = output.CommitParent(temp!);
-                    pending.Add(new(tempStream, temp!, target!, active.Modified, active.Key, current, parentDirectory, parentPath));
+                    pending.Add(new(active.Id, tempStream, temp!, target!, active.Modified, active.Key, current, parentDirectory, parentPath));
                     pendingNames.Add(resolved!); pendingNames.Add(target!);
                     pendingBytes = checked(pendingBytes + current);
                     tempStream = null;
@@ -285,7 +292,7 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
             try
             {
                 if (archive != null) archive.Extract(order, Begin, WriteNative, Finish);
-                else
+                else if (order.Length > 0) // a single stream an earlier attempt already wrote is not written again
                 {
                     Begin(0);
                     byte[] buffer = new byte[131072];

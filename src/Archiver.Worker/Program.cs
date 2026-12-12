@@ -21,5 +21,13 @@ int pending = TaskRecovery.RecoverPending(Path.GetTempPath());
 if (pending > 0) Emit(new() { Message = $"有 {pending} 项临时文件恢复尚待完成，后续会再次检查。" });
 var result = await Task.Run(() => engine.Execute(request, Emit, cancel.Token));
 request = null;
+// A large listing goes in chunks, so neither process holds the whole directory as one JSON text.
+const int ItemsPerEvent = 2000;
+if (result.Items is { Length: > ItemsPerEvent } items)
+{
+    for (int start = 0; start < items.Length; start += ItemsPerEvent)
+        Emit(new() { Kind = "items", Items = items[start..Math.Min(start + ItemsPerEvent, items.Length)] });
+    result = result with { Items = null };
+}
 Emit(result);
 return result.Success ? 0 : 1;

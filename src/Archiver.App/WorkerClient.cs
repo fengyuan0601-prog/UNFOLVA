@@ -32,6 +32,7 @@ public static class WorkerClient
         bool forced = false;
         var watchdog = WatchCancellation();
         WorkerEvent? result = null;
+        List<ArchiveItem>? listed = null; // a large listing arrives in chunks before the result
         try
         {
             await inputGate.WaitAsync(token);
@@ -46,7 +47,9 @@ public static class WorkerClient
             {
                 var update = JsonSerializer.Deserialize<WorkerEvent>(line, Protocol.Json);
                 if (update == null) continue;
-                if (update.Kind == "result") result = update; else progress(update);
+                if (update.Kind == "items") (listed ??= []).AddRange(update.Items ?? []);
+                else if (update.Kind == "result") result = listed != null && update.Items == null ? update with { Items = [.. listed] } : update;
+                else progress(update);
             }
             await exited; await errors;
             if (forced || token.IsCancellationRequested && result?.Success != true) return Cancelled(forced);

@@ -78,7 +78,7 @@ public sealed class TaskRecovery : IDisposable
         return journalRoot = root;
     }
 
-    private static string OpenPrivateRoot(string temporaryRoot)
+    internal static string OpenPrivateRoot(string temporaryRoot)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         using var identity = WindowsIdentity.GetCurrent();

@@ -23,6 +23,11 @@ public sealed class TaskRow : INotifyPropertyChanged
     public string Destination { get; init; } = "";
     public ArchiveRequest Request { get; init; } = new(); // Always stripped of the password.
     public WorkerEvent? Result { get; set; }
+    // Entries already written by this task and the archive they came from, so a retry does not write them again.
+    public HashSet<int> Done { get; } = [];
+    public string? DoneStamp { get; set; }
+    public ArchiveRequest Resume(string? secret) => Done.Count == 0 || DoneStamp == null || Request.Operation != "extract" ? Request with { Password = secret }
+        : Request with { Password = secret, Done = [.. Done], ExpectedArchiveStamp = DoneStamp };
     private string status = "等待中";
     public string Status { get => status; set { status = value; PropertyChanged?.Invoke(this, new(nameof(Status))); } }
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -354,6 +359,9 @@ public sealed partial class MainWindow : Window
     {
         try { return Path.IsPathFullyQualified(value) && Path.GetFullPath(value).Length > 3; } catch { return false; }
     }
+    // The worker writes to local disks only. Say so in the dialog rather than when the task starts.
+    private static string? DestinationProblem(string value, string invalid) =>
+        !ValidDestination(value) ? invalid : SafeOutput.IsNetworkPath(Path.GetFullPath(value)) ? "暂不支持网络位置。请选择本地磁盘中的文件夹。" : null;
     private Task ExtractDialog(bool askDestination = false)
     {
         if (archive.Length == 0) return Task.CompletedTask;
@@ -369,7 +377,7 @@ public sealed partial class MainWindow : Window
         dialog.Note(selected is null ? "解压全部条目。保留原压缩包。" : $"解压 {selected.Length:N0} 个所选条目，保留目录结构与原压缩包。");
         dialog.Validate = () =>
         {
-            if (!ValidDestination(destination.Text)) return dialog.Error("请选择有效的绝对目录路径。", destination);
+            if (DestinationProblem(destination.Text, "请选择有效的绝对目录路径。") is { } problem) return dialog.Error(problem, destination);
             if (!long.TryParse(max.Text, out long gib) || gib is < 1 or > 1_000_000) return dialog.Error("请输入 1–1000000 之间的整数 GiB。", max);
             if (conflict.SelectedIndex == 2)
             {
@@ -399,7 +407,7 @@ public sealed partial class MainWindow : Window
         var secret = new PasswordBox(); dialog.Field("本批密码（可留空，不保存）", secret);
         var conflict = AppDialog.Choices(ConflictNames, preferences.Conflict); dialog.Field("遇到同名文件", conflict);
         dialog.Note("密码失败时会针对当前包提示重试；取消密码框会继续后续任务。可随时取消全部任务。");
-        dialog.Validate = () => ValidDestination(destination.Text) || dialog.Error("请选择有效的绝对目录路径。", destination);
+        dialog.Validate = () => DestinationProblem(destination.Text, "请选择有效的绝对目录路径。") is not { } problem || dialog.Error(problem, destination);
         if (dialog.ShowDialog() == true)
         {
             var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -448,7 +456,7 @@ public sealed partial class MainWindow : Window
         dialog.Note("ZIP 密码支持 1–99 位可打印 ASCII；中文密码请选 7z。创建时先在系统临时位置复制源文件，系统盘与目标盘都需留有足够空间。已有压缩包不会被覆盖。");
         dialog.Validate = () =>
         {
-            if (!ValidDestination(destination.Text)) return dialog.Error("请输入完整的目标文件路径。", destination);
+            if (DestinationProblem(destination.Text, "请输入完整的目标文件路径。") is { } problem) return dialog.Error(problem, destination);
             if (File.Exists(destination.Text) || Directory.Exists(destination.Text)) return dialog.Error("目标已存在，请使用新的压缩包名称。", destination);
             if (secret.Password != confirmation.Password)
                 return dialog.Error("两次输入的密码不一致。", confirmation);
@@ -460,7 +468,7 @@ public sealed partial class MainWindow : Window
     }
     private void Enqueue(ArchiveRequest request, bool start = true)
     {
-        var row = new TaskRow { Title = request.Operation == "create" ? "压缩 · " + Path.GetFileName(request.Destination) : (request.Operation == "test" ? "测试 · " : "解压 · ") + Path.GetFileName(request.Archive), Destination = request.Destination, Request = request with { Password = null } };
+        var row = new TaskRow { Title = request.Operation == "create" ? "压缩 · " + Path.GetFileName(request.Destination) : (request.Operation == "test" ? "测试 · " : "解压 · ") + Path.GetFileName(request.Archive), Destination = request.Destination, Request = request with { Password = null } }; if (request.Done is { } done && request.ExpectedArchiveStamp != null) { row.DoneStamp = request.ExpectedArchiveStamp; row.Done.UnionWith(done); }
         taskRows.Insert(0, row); queue.Enqueue((request, row)); CancelAllButton.IsEnabled = true; ResponsiveLayout(); if (start) StartQueue();
     }
     private void StartQueue() { if (!busy && queue.Count > 0 && !closing) { busy = true; activeOperation = RunQueue(); } }
@@ -483,6 +491,12 @@ public sealed partial class MainWindow : Window
                         result = await WorkerClient.Run(request, update =>
                         {
                             if (update.VerifiedEntryId is int id) checkedRows?.Completed.TryAdd(id, 0);
+                            if (update.ArchiveStamp != null || update.CommittedEntryId != null)
+                                lock (row.Done)
+                                {
+                                    if (update.ArchiveStamp != null && update.ArchiveStamp != row.DoneStamp) { row.Done.Clear(); row.DoneStamp = update.ArchiveStamp; }
+                                    if (update.CommittedEntryId is int written) row.Done.Add(written);
+                                }
                             long now = Environment.TickCount64;
                             if (now - lastUpdate < 120) return;
                             lastUpdate = now;
@@ -505,6 +519,7 @@ public sealed partial class MainWindow : Window
                         UpdateOpenDetails();
                     }
                     row.Result = result; row.Status = result.Message;
+                    if (result.Code == "archive-changed") lock (row.Done) { row.Done.Clear(); row.DoneStamp = null; }
                     TaskState.Text = result.Success ? "任务完成" : result.Code == "cancelled" ? "任务已取消" : "任务未完成";
                     Footer.Text = TaskState.Text + " · " + result.Message + " · 可在任务中查看详情";
                     TaskDetail.Text = result.Message + (result.Success ? "\n" + result.Path : "\n已完成文件会保留，可查看任务详情。");
@@ -516,8 +531,8 @@ public sealed partial class MainWindow : Window
                     }
                     if (!closing && !result.Success && result.Code == "password" && request.Operation is "extract" or "test")
                     {
-                        string? retry = AskPassword("当前任务需要重试", row.Title + "\n" + result.Message + "\n已完成条目会保留；重试沿用本次冲突策略。");
-                        if (retry != null) { request = request with { Password = retry }; continue; }
+                        string? retry = AskPassword("当前任务需要重试", row.Title + "\n" + result.Message + "\n已完成条目会保留，重试时不再重复写入；其余条目沿用本次冲突策略。");
+                        if (retry != null) { lock (row.Done) request = row.Resume(retry); continue; }
                     }
                     request = request with { Password = null }; break;
                 }
@@ -540,12 +555,12 @@ public sealed partial class MainWindow : Window
         if (TaskList.SelectedItem is not TaskRow row) { Info("选择一个任务", "在任务列表中选择任务后，可查看详情、输出目录或重新排队。"); return Task.CompletedTask; }
         var dialog = new AppDialog(this, row.Title, "重试任务", "关闭");
         var result = row.Result; dialog.Note($"状态：{row.Status}\n输出位置：{row.Destination}\n成功条目：{result?.Completed ?? 0:N0}\n跳过条目：{result?.Skipped ?? 0:N0}\n失败或中断条目：{result?.FailedEntry ?? "—"}\n已处理数据：{Display.Bytes(result?.Bytes ?? 0)}\n结果代码：{result?.Code ?? "—"}", false);
-        dialog.Note("失败或取消可能保留已完成条目。重试会重新处理所选范围，并使用原任务冲突策略。密码需重新输入。");
+        dialog.Note("失败或取消可能保留已完成条目。重试时跳过这些条目，其余条目使用原任务冲突策略。密码需重新输入。");
         dialog.Primary.IsEnabled = result != null && !result.Success;
         if (dialog.ShowDialog() == true)
         {
             string? secret = AskPassword("重试任务", "无密码可留空继续。密码不保存。");
-            if (secret != null) Enqueue(row.Request with { Password = secret });
+            if (secret != null) { ArchiveRequest retry; lock (row.Done) retry = row.Resume(secret); Enqueue(retry); }
         }
         return Task.CompletedTask;
     }
@@ -642,7 +657,9 @@ public sealed partial class MainWindow : Window
         }
         extPanel.IsEnabled = !Program.IsBrowserCandidate; dialog.Add(extPanel);
         dialog.Note("BZ2、XZ、Zstandard 当前读取其中的 TAR 内容；独立 GZip 可解出单个文件。创建格式为 ZIP 和 7z。");
-        var defaults = new Button { Content = "设为默认压缩软件", HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 0, 8) };
+        // Windows lists an application as a default only once it is registered, so this button registers at once.
+        // Closing the dialog keeps that registration: the default may already have been chosen in Windows Settings.
+        var defaults = new Button { Content = "设为默认压缩软件（立即生效）", HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 0, 8) };
         defaults.Click += (_, _) =>
         {
             defaults.IsEnabled = false;
@@ -653,21 +670,22 @@ public sealed partial class MainWindow : Window
                 if (chosen.Length == 0) { Info("选择文件类型", "请先选择要用启匣打开的格式。"); return; }
                 IntegrationManager.Apply(IntegrationManager.Inspect().MenuOwned, true, chosen);
                 openWith.IsChecked = true;
+                Footer.Text = "已加入打开方式（已生效），请在 Windows 设置中确认默认应用。";
                 Process.Start(new ProcessStartInfo(IntegrationManager.DefaultAppsSettingsUri()) { UseShellExecute = true });
             }
             catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or UnauthorizedAccessException or IOException)
             { Info("无法打开默认应用设置", e.Message); }
-            finally { defaults.Content = "设为默认压缩软件"; defaults.IsEnabled = true; }
+            finally { defaults.Content = "设为默认压缩软件（立即生效）"; defaults.IsEnabled = true; }
         };
         defaults.IsEnabled = !Program.IsBrowserCandidate; dialog.Add(defaults);
-        dialog.Note("在 Windows 设置中选择“启匣 UNFOLVA 公开版”，再为 ZIP、7z 等格式确认默认应用。");
+        dialog.Note("此按钮立即把所选格式加入打开方式，不受“应用”或“关闭”影响。随后在 Windows 设置中选择“启匣 UNFOLVA 公开版”，为 ZIP、7z 等格式确认默认应用。要移除，取消勾选“添加到打开方式与默认应用候选”后点“应用”。");
         dialog.Note("Windows 11：启用右键菜单后，可在“显示更多选项”中找到启匣公开版。");
         dialog.Page("关于");
         dialog.Note($"{Program.AppTitle} {DisplayVersion} · IDEORIN\n本地处理 · 免费 · 无广告 · 无账号\n启匣源码 MIT · 图标 CC0\n第三方许可见安装目录中的 THIRD-PARTY-NOTICES.md。\n设置目录：{AppStorage.Path}");
         if (AppStorage.StorageStatus != null) dialog.Note(AppStorage.StorageStatus);
         dialog.Validate = () =>
         {
-            if (output.Text.Length > 0 && !ValidDestination(output.Text)) return dialog.Error("留空或填写有效的绝对目录路径。", output);
+            if (output.Text.Length > 0 && DestinationProblem(output.Text, "留空或填写有效的绝对目录路径。") is { } problem) return dialog.Error(problem, output);
             if (!long.TryParse(gib.Text, out long max) || max is < 1 or > 1_000_000 || !int.TryParse(count.Text, out int limit) || limit is < 1 or > 10_000_000) { Info("请检查安全上限", "体积为 1–1000000 GiB，条目数为 1–10000000。"); return false; }
             return true;
         };

@@ -14,8 +14,10 @@
 #include <string>
 #include <vector>
 #include <new>
+// Generated at build time from ArchiveFormats.Extensions, so the menu and the application agree.
+#include "ArchiveExtensions.h"
 
-// Shared native IExplorerCommand for both classic registration and sparse package identity.
+// Native IExplorerCommand behind the Explorer menu.
 // No archive scanning or output writes occur while constructing a menu.
 static const CLSID CLSID_Unfolva = {0x68bfe7c6,0x5d93,0x45df,{0x9d,0xa9,0xa2,0x94,0x34,0x19,0x74,0xb5}};
 static HMODULE moduleHandle;
@@ -42,12 +44,95 @@ static HRESULT PipeSecurity(PSECURITY_DESCRIPTOR* descriptor) {
     if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(),SDDL_REVISION_1,descriptor,nullptr)) return HRESULT_FROM_WIN32(GetLastError());
     return S_OK;
 }
-static HRESULT Complete(HANDLE pipe, OVERLAPPED& overlapped, DWORD& transferred) {
-    if(WaitForSingleObject(overlapped.hEvent,15000)!=WAIT_OBJECT_0) {
+// Waits for a pipe operation, but stops at once if the application exits first (for example when
+// it cannot start), instead of waiting for the full timeout.
+static HRESULT Complete(HANDLE pipe, OVERLAPPED& overlapped, DWORD& transferred, HANDLE child) {
+    HANDLE waits[]={overlapped.hEvent,child};
+    DWORD wait=WaitForMultipleObjects(2,waits,FALSE,15000);
+    if(wait!=WAIT_OBJECT_0) {
         CancelIoEx(pipe,&overlapped); GetOverlappedResult(pipe,&overlapped,&transferred,TRUE);
-        return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        return HRESULT_FROM_WIN32(wait==WAIT_OBJECT_0+1 ? ERROR_PROCESS_ABORTED : ERROR_TIMEOUT);
     }
     return GetOverlappedResult(pipe,&overlapped,&transferred,FALSE)?S_OK:HRESULT_FROM_WIN32(GetLastError());
+}
+static std::wstring ExePath();
+// Paths travel through an ephemeral current-user-only local pipe, never a
+// selection file. The application receives only an unpredictable identifier.
+static HRESULT Deliver(const std::wstring& content) {
+    GUID id; if(FAILED(CoCreateGuid(&id))) return E_FAIL;
+    wchar_t guid[40]; StringFromGUID2(id,guid,40);
+    std::wstring identifier(guid+1,36), name=L"\\\\.\\pipe\\Unfolva-Public-Shell-"+identifier;
+    PSECURITY_DESCRIPTOR descriptor=nullptr; HRESULT hr=PipeSecurity(&descriptor); if(FAILED(hr)) return hr;
+    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES),descriptor,FALSE};
+    Handle pipe(CreateNamedPipeW(name.c_str(),PIPE_ACCESS_OUTBOUND|FILE_FLAG_OVERLAPPED|FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_BYTE|PIPE_WAIT|PIPE_REJECT_REMOTE_CLIENTS,1,65536,0,15000,&attributes));
+    LocalFree(descriptor); if(pipe.value==INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(GetLastError());
+    Handle event(CreateEventW(nullptr,TRUE,FALSE,nullptr)); if(!event.value) return HRESULT_FROM_WIN32(GetLastError());
+    OVERLAPPED pending{}; pending.hEvent=event.value;
+    BOOL connected=ConnectNamedPipe(pipe.value,&pending); DWORD connectError=connected?ERROR_SUCCESS:GetLastError();
+    if(!connected && connectError!=ERROR_IO_PENDING && connectError!=ERROR_PIPE_CONNECTED) return HRESULT_FROM_WIN32(connectError);
+    auto exe=ExePath(); std::wstring command=L"\""+exe+L"\" --shell-pipe \""+identifier+L"\"";
+    STARTUPINFOW startup{}; startup.cb=sizeof(startup); PROCESS_INFORMATION process{};
+    if(!CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,FALSE,0,nullptr,nullptr,&startup,&process)) {
+        hr=HRESULT_FROM_WIN32(GetLastError()); CancelIoEx(pipe.value,&pending); DWORD ignored=0; GetOverlappedResult(pipe.value,&pending,&ignored,TRUE); return hr;
+    }
+    Handle child(process.hProcess); CloseHandle(process.hThread);
+    DWORD transferred=0;
+    if(connectError==ERROR_IO_PENDING) { hr=Complete(pipe.value,pending,transferred,child.value); if(FAILED(hr)) return hr; }
+    ULONG client=0;
+    if(!GetNamedPipeClientProcessId(pipe.value,&client) || client!=process.dwProcessId) return E_ACCESSDENIED;
+    ResetEvent(event.value); pending={}; pending.hEvent=event.value;
+    DWORD size=static_cast<DWORD>(content.size()*sizeof(wchar_t));
+    if(!WriteFile(pipe.value,content.data(),size,&transferred,&pending)) {
+        if(GetLastError()!=ERROR_IO_PENDING) return HRESULT_FROM_WIN32(GetLastError());
+        hr=Complete(pipe.value,pending,transferred,child.value); if(FAILED(hr)) return hr;
+    }
+    return transferred==size?S_OK:E_FAIL;
+}
+// The handoff runs on its own thread so that Explorer never waits for the application to start.
+// The thread holds a reference to this DLL, so Explorer cannot unload it while the thread runs.
+static DWORD WINAPI HandoffThread(void* parameter) {
+    std::unique_ptr<std::wstring> content(static_cast<std::wstring*>(parameter));
+    HRESULT hr=E_FAIL;
+    try { hr=Deliver(*content); } catch(...) {}
+    content.reset();
+    if(FAILED(hr))
+        MessageBoxW(nullptr,L"启匣没有启动，所选项目未能交给启匣。请稍后重试；如果仍然失败，请重新安装启匣。",
+                    L"启匣 UNFOLVA",MB_OK|MB_ICONWARNING|MB_SETFOREGROUND);
+    FreeLibraryAndExitThread(moduleHandle,0);
+}
+static HRESULT StartHandoff(std::wstring content) {
+    HMODULE self=nullptr;
+    if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,reinterpret_cast<LPCWSTR>(&HandoffThread),&self)) return HRESULT_FROM_WIN32(GetLastError());
+    auto job=new(std::nothrow) std::wstring(std::move(content));
+    HANDLE thread=job ? CreateThread(nullptr,0,HandoffThread,job,0,nullptr) : nullptr;
+    if(!thread) { DWORD error=job?GetLastError():ERROR_OUTOFMEMORY; delete job; FreeLibrary(self); return HRESULT_FROM_WIN32(error); }
+    CloseHandle(thread); return S_OK;
+}
+// Which commands apply to a selection. Only names and shell attributes are read: no archive is opened.
+struct Selection { bool files=false; bool archives=false; };
+static bool IsArchiveName(const std::wstring& path) {
+    auto slash=path.find_last_of(L"\\/"); auto dot=path.find_last_of(L'.');
+    if(dot==std::wstring::npos || (slash!=std::wstring::npos && dot<slash)) return false;
+    for(auto extension:archiveExtensions) if(!_wcsicmp(path.c_str()+dot,extension)) return true;
+    return false;
+}
+static Selection Classify(IShellItemArray* items) {
+    Selection result; DWORD count=0;
+    if(!items || FAILED(items->GetCount(&count)) || !count) return result;
+    bool archives=true;
+    for(DWORD i=0;i<count;i++) {
+        IShellItem* item=nullptr; if(FAILED(items->GetItemAt(i,&item))) return result;
+        SFGAOF attributes=0; HRESULT hr=item->GetAttributes(SFGAO_FILESYSTEM|SFGAO_FOLDER|SFGAO_STREAM,&attributes);
+        PWSTR path=nullptr; if(SUCCEEDED(hr)) hr=item->GetDisplayName(SIGDN_FILESYSPATH,&path);
+        item->Release();
+        if(FAILED(hr) || !(attributes&SFGAO_FILESYSTEM)) { CoTaskMemFree(path); return result; }
+        // A ZIP file reports itself as a folder too, but unlike a real folder it is also a stream.
+        bool folder=(attributes&SFGAO_FOLDER) && !(attributes&SFGAO_STREAM);
+        if(folder || !IsArchiveName(path)) archives=false;
+        CoTaskMemFree(path);
+    }
+    result.files=true; result.archives=archives; return result;
 }
 static std::wstring ExePath() {
     wchar_t path[32768]; DWORD n = GetModuleFileNameW(moduleHandle, path, 32768);
@@ -81,7 +166,13 @@ public:
     HRESULT STDMETHODCALLTYPE GetIcon(IShellItemArray*, PWSTR* out) override { auto path=ExePath()+L",0"; return SHStrDupW(path.c_str(),out); }
     HRESULT STDMETHODCALLTYPE GetToolTip(IShellItemArray*, PWSTR* out) override { if(out) *out=nullptr; return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE GetCanonicalName(GUID* out) override { if(!out) return E_POINTER; *out=CLSID_Unfolva; out->Data1 += mode; return S_OK; }
-    HRESULT STDMETHODCALLTYPE GetState(IShellItemArray*, BOOL, EXPCMDSTATE* out) override { if(!out) return E_POINTER; *out=ECS_ENABLED; return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetState(IShellItemArray* items, BOOL, EXPCMDSTATE* out) override {
+        if(!out) return E_POINTER;
+        // Opening and extracting apply to archives only; creating applies to any files and folders.
+        Selection selection=Classify(items);
+        bool shown=(mode==1 || mode==2 || mode==4) ? selection.archives : selection.files;
+        *out=shown ? ECS_ENABLED : ECS_HIDDEN; return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE GetFlags(EXPCMDFLAGS* out) override { if(!out) return E_POINTER; *out=mode==0 ? ECF_HASSUBCOMMANDS : ECF_DEFAULT; return S_OK; }
     HRESULT STDMETHODCALLTYPE EnumSubCommands(IEnumExplorerCommand** out) override { if(!out) return E_POINTER; *out=nullptr; if(mode) return E_NOTIMPL; *out=new(std::nothrow) Enumerator; return *out?S_OK:E_OUTOFMEMORY; }
     HRESULT STDMETHODCALLTYPE Invoke(IShellItemArray* items, IBindCtx*) override {
@@ -100,37 +191,7 @@ public:
             content += selected; content += L"\n";
             if(content.size()>16*1024*1024) return HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
         }
-        // Paths travel through an ephemeral current-user-only local pipe, never a
-        // selection file. The application receives only an unpredictable identifier.
-        GUID id; if(FAILED(CoCreateGuid(&id))) return E_FAIL;
-        wchar_t guid[40]; StringFromGUID2(id,guid,40);
-        std::wstring identifier(guid+1,36), name=L"\\\\.\\pipe\\Unfolva-Public-Shell-"+identifier;
-        PSECURITY_DESCRIPTOR descriptor=nullptr; hr=PipeSecurity(&descriptor); if(FAILED(hr)) return hr;
-        SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES),descriptor,FALSE};
-        Handle pipe(CreateNamedPipeW(name.c_str(),PIPE_ACCESS_OUTBOUND|FILE_FLAG_OVERLAPPED|FILE_FLAG_FIRST_PIPE_INSTANCE,
-            PIPE_TYPE_BYTE|PIPE_WAIT|PIPE_REJECT_REMOTE_CLIENTS,1,65536,0,15000,&attributes));
-        LocalFree(descriptor); if(pipe.value==INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(GetLastError());
-        Handle event(CreateEventW(nullptr,TRUE,FALSE,nullptr)); if(!event.value) return HRESULT_FROM_WIN32(GetLastError());
-        OVERLAPPED pending{}; pending.hEvent=event.value;
-        BOOL connected=ConnectNamedPipe(pipe.value,&pending); DWORD connectError=connected?ERROR_SUCCESS:GetLastError();
-        if(!connected && connectError!=ERROR_IO_PENDING && connectError!=ERROR_PIPE_CONNECTED) return HRESULT_FROM_WIN32(connectError);
-        auto exe=ExePath(); std::wstring command=L"\""+exe+L"\" --shell-pipe \""+identifier+L"\"";
-        STARTUPINFOW startup{}; startup.cb=sizeof(startup); PROCESS_INFORMATION process{};
-        if(!CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,FALSE,0,nullptr,nullptr,&startup,&process)) {
-            hr=HRESULT_FROM_WIN32(GetLastError()); CancelIoEx(pipe.value,&pending); DWORD ignored=0; GetOverlappedResult(pipe.value,&pending,&ignored,TRUE); return hr;
-        }
-        Handle child(process.hProcess); CloseHandle(process.hThread);
-        DWORD transferred=0;
-        if(connectError==ERROR_IO_PENDING) { hr=Complete(pipe.value,pending,transferred); if(FAILED(hr)) return hr; }
-        ULONG client=0;
-        if(!GetNamedPipeClientProcessId(pipe.value,&client) || client!=process.dwProcessId) return E_ACCESSDENIED;
-        ResetEvent(event.value); pending={}; pending.hEvent=event.value;
-        DWORD size=static_cast<DWORD>(content.size()*sizeof(wchar_t));
-        if(!WriteFile(pipe.value,content.data(),size,&transferred,&pending)) {
-            if(GetLastError()!=ERROR_IO_PENDING) return HRESULT_FROM_WIN32(GetLastError());
-            hr=Complete(pipe.value,pending,transferred); if(FAILED(hr)) return hr;
-        }
-        return transferred==size?S_OK:E_FAIL;
+        return StartHandoff(std::move(content));
       } catch(const std::bad_alloc&) { return E_OUTOFMEMORY; } catch(...) { return E_FAIL; }
     }
 };

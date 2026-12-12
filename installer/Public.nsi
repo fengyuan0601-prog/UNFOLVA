@@ -4,8 +4,8 @@
 !include "FileFunc.nsh"
 !include "x64.nsh"
 !include "WinVer.nsh"
-!define VERSION "1.1.1"
-!define TITLE "启匣 UNFOLVA 1.1.1 公开版"
+!define VERSION "1.1.2"
+!define TITLE "启匣 UNFOLVA 1.1.2 公开版"
 !define UNINSTALL "Software\Microsoft\Windows\CurrentVersion\Uninstall\UnfolvaPublic"
 !define RUNTIME_URL "https://dotnet.microsoft.com/download/dotnet/10.0"
 Name "${TITLE}"
@@ -16,7 +16,7 @@ ManifestDPIAware true
 SetFont "Microsoft YaHei UI" 10
 SetCompressor /SOLID zlib
 BrandingText "UNFOLVA · 本地处理，免费无广告"
-VIProductVersion "1.1.1.0"
+VIProductVersion "1.1.2.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${TITLE}"
 VIAddVersionKey /LANG=2052 "FileDescription" "启匣 UNFOLVA 公开版安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "${VERSION}"
@@ -43,7 +43,7 @@ Var UpgradeCommitted
 !define MUI_TEXTCOLOR "18353C"
 !define MUI_INSTFILESPAGE_COLORS "18353C F7FAF9"
 !define MUI_WELCOMEPAGE_TITLE "欢迎使用启匣公开版"
-!define MUI_WELCOMEPAGE_TEXT "本地压缩与解压 · 免费无广告$\r$\n$\r$\n安装前请关闭启匣公开版及其任务。从公开版 1.0 或 1.1 升级时会保留原设置、Windows 关联和可回退的旧程序文件。$\r$\n$\r$\n安装目录：$INSTDIR"
+!define MUI_WELCOMEPAGE_TEXT "本地压缩与解压 · 免费无广告$\r$\n$\r$\n安装前请关闭启匣公开版及其任务。从公开版 1.0、1.1 或 1.1.1 升级时会保留原设置、Windows 关联和可回退的旧程序文件。$\r$\n$\r$\n安装目录：$INSTDIR"
 !define MUI_FINISHPAGE_TITLE "启匣公开版已安装"
 !define MUI_FINISHPAGE_TEXT "从开始菜单打开“启匣 UNFOLVA 公开版”。$\r$\n$\r$\n升级时，旧版程序文件备份保存在安装目录旁的 UNFOLVA-Public-<旧版本>-Backup 文件夹。"
 !insertmacro MUI_PAGE_WELCOME
@@ -165,6 +165,7 @@ Section "启匣公开版"
     ; Only the public releases this build knows how to replace are upgraded in place.
     ${If} $PreviousVersion != "1.0"
     ${AndIf} $PreviousVersion != "1.1"
+    ${AndIf} $PreviousVersion != "1.1.1"
       StrCpy $PreviousVersion ""
     ${EndIf}
     ${If} $PreviousDir != $INSTDIR

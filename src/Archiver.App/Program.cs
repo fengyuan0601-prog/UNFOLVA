@@ -36,8 +36,10 @@ public static class Program
             catch { }
         };
         var preferences = AppStorage.Load();
-        _ = Task.Run(() => TaskRecovery.RecoverPending(WorkerClient.TemporaryRoot));
+        // A decoded TAR kept for reuse belongs to one session of the application: drop it on start and on close.
+        _ = Task.Run(() => { DecodedCache.Clear(WorkerClient.TemporaryRoot); TaskRecovery.RecoverPending(WorkerClient.TemporaryRoot); });
         application.Run(new MainWindow(preferences, startupCommand));
+        DecodedCache.Clear(WorkerClient.TemporaryRoot);
     }
 }
 

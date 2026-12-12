@@ -22,4 +22,5 @@ SOFTWARE.
 
 This license applies to UNFOLVA's original application, worker, shell extension,
 installer and test code. Third-party components retain their own licenses and
-copyright notices. See THIRD-PARTY-NOTICES.md and third_party/licenses/.
+copyright notices. See THIRD-PARTY-NOTICES.md and the licenses folder of the
+installed application.

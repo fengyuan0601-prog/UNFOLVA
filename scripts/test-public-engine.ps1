@@ -23,8 +23,12 @@ function RunWorker([hashtable]$Request) {
         $out=$process.StandardOutput.ReadToEndAsync()
         $err=$process.StandardError.ReadToEndAsync()
         if (!$process.WaitForExit(45000)) { $process.Kill($true); throw 'Worker timed out' }
-        $result=($out.GetAwaiter().GetResult().Trim() -split '\r?\n' | Select-Object -Last 1) | ConvertFrom-Json
+        $lines=$out.GetAwaiter().GetResult().Trim() -split '\r?\n'
+        $result=($lines | Select-Object -Last 1) | ConvertFrom-Json
         if ($result.Kind -ne 'result') { throw "No result: $($err.GetAwaiter().GetResult())" }
+        # A large listing arrives in chunks before the result, as the application receives it.
+        $chunks=@($lines | Where-Object { $_.StartsWith('{"Kind":"items"') } | ForEach-Object { ($_ | ConvertFrom-Json).Items })
+        if ($chunks.Count -and $null -eq $result.Items) { $result.Items=$chunks }
         return $result
     } finally { $process.Dispose() }
 }

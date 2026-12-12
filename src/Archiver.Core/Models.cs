@@ -18,6 +18,9 @@ public sealed record ArchiveRequest
     public bool EncryptHeaders { get; set; } = true;
     public int? CodePage { get; set; }
     public int[]? Selected { get; set; }
+    // Entries an earlier attempt of the same task already wrote (needs ExpectedArchiveStamp). They are not written again,
+    // so a retry under "keep both" does not add a second copy of each.
+    public int[]? Done { get; set; }
     public string? ExpectedArchiveStamp { get; set; }
     public ConflictPolicy Conflict { get; set; } = ConflictPolicy.Rename;
     public long MaxBytes { get; set; } = 100L * 1024 * 1024 * 1024;
@@ -49,6 +52,7 @@ public sealed record WorkerEvent
     public string? FailedEntry { get; init; }
     public int? FailedEntryId { get; init; }
     public int? VerifiedEntryId { get; init; }
+    public int? CommittedEntryId { get; init; }
     public ArchiveItem[]? Items { get; init; }
     public string? ArchiveStamp { get; init; }
     public bool Success { get; init; }

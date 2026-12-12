@@ -29,11 +29,13 @@ public sealed class SafeOutput : IDisposable
     private SafeOutput(string root, bool create)
     {
         Root = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
-        if (Root.Length < 3 || Root.StartsWith(@"\\")) throw new ArchiveProblem("unsafe-path", "请选择本地磁盘中的输出文件夹。");
+        if (Root.Length < 3 || IsNetworkPath(Root)) throw new ArchiveProblem("unsafe-path", "请选择本地磁盘中的输出文件夹。");
         try { PinDirectory(Root, create); }
         catch { Dispose(); throw; }
     }
     internal static SafeOutput ExistingDirectory(string root) => new(root, false);
+    /// <summary>Output goes to local disks only; the application checks this before a task starts.</summary>
+    public static bool IsNetworkPath(string fullPath) => fullPath.StartsWith(@"\\", StringComparison.Ordinal);
     public static string Normalize(string key)
     {
         key = key.Replace('\\', '/').TrimEnd('/');
@@ -165,6 +167,31 @@ public sealed class SafeOutput : IDisposable
             return new FileStream(handle, FileAccess.Read, bufferSize, isAsync: false);
         }
         catch { handle.Dispose(); throw; }
+    }
+    /// <summary>Opens a file in a pinned directory for reading while still letting it be deleted, so a cleaner never
+    /// waits for a reader. Links and reparse points are refused.</summary>
+    internal FileStream OpenSharedFile(string fullPath)
+    {
+        string parent = Path.GetDirectoryName(fullPath)!, name = Path.GetFileName(fullPath);
+        var parentHandle = held[parent].Directory;
+        var handle = OpenRelative(parentHandle, name, 0x00120089, 5, 1, 0x00200060, 0);
+        try
+        {
+            _ = RecoveryIdentity(handle);
+            ValidateLocation(handle, parentHandle, name);
+            return new FileStream(handle, FileAccess.Read, 131072, isAsync: false);
+        }
+        catch { handle.Dispose(); throw; }
+    }
+    /// <summary>Deletes a file in a pinned directory; an open reader keeps it until it closes.</summary>
+    internal void DeleteSharedFile(string fullPath)
+    {
+        string parent = Path.GetDirectoryName(fullPath)!, name = Path.GetFileName(fullPath);
+        var parentHandle = held[parent].Directory;
+        using var handle = OpenRelative(parentHandle, name, 0x00110080, 7, 1, 0x00200060, 0);
+        _ = RecoveryIdentity(handle);
+        ValidateLocation(handle, parentHandle, name);
+        MarkForDeletion(handle);
     }
     internal static string SourceStamp(FileStream source)
     {

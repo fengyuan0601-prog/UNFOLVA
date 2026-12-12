@@ -18,6 +18,15 @@ $expected=@{
 foreach ($file in $expected.Keys) {
     if ((Get-FileHash -LiteralPath "$Vendor\$file").Hash -ne $expected[$file]) { throw "Unexpected upstream checksum: $file" }
 }
+# One list of archive extensions, ArchiveFormats.Extensions, serves the application, the Explorer menu and the uninstaller.
+$formats=Get-Content -LiteralPath "$root\src\Archiver.Core\ArchiveFormats.cs" -Raw
+if ($formats -notmatch "string\[\] Extensions = \[([^\]]+)\]") { throw "Could not read the archive extensions" }
+$extensions=@([regex]::Matches($Matches[1],"""(\.[a-z0-9]+)""") | ForEach-Object { $_.Groups[1].Value })
+if ($extensions.Count -lt 10) { throw "Unexpected archive extension list" }
+$generated=Join-Path $Work "generated"
+New-Item -ItemType Directory -Force $generated | Out-Null
+"static const wchar_t* const archiveExtensions[] = {" + (($extensions | ForEach-Object { "L`"$_`"" }) -join ",") + "};" | Set-Content -LiteralPath "$generated\ArchiveExtensions.h" -Encoding ascii
+$extensions | ForEach-Object { "  DeleteRegValue HKCU `"Software\Classes\$_\OpenWithProgids`" `"Unfolva.Public.Archive`"" } | Set-Content -LiteralPath "$Work\open-with-extensions.nsh" -Encoding ascii
 # Earlier builds with other settings can leave intermediates that publish reuses as up to date.
 # Start every release build from clean project outputs so identical sources give identical files.
 foreach ($project in 'Archiver.Core','Archiver.Worker','Archiver.App') {
@@ -31,7 +40,7 @@ foreach ($project in 'Archiver.Worker','Archiver.App') {
     if ($LASTEXITCODE) { throw "Could not publish $project" }
 }
 & "$root\src\Archiver.SevenZip\build-bridge.ps1" -SourceRoot "$Vendor\7zip-source" -MingwBin $MingwBin -Output "$payload\ArchiveBridge.dll"
-& "$MingwBin\g++.exe" -shared -O2 -std=c++17 -s -static -static-libgcc -static-libstdc++ -municode "-Wl,--no-insert-timestamp" "-Wl,--disable-auto-image-base" "-ffile-prefix-map=$root=src" "$root\src\Archiver.Shell\ShellCommand.cpp" -o "$payload\Unfolva.Public.Shell.dll" -lole32 -lshlwapi -luuid -lshell32 -ladvapi32
+& "$MingwBin\g++.exe" -shared -O2 -std=c++17 -s -static -static-libgcc -static-libstdc++ -municode "-Wl,--no-insert-timestamp" "-Wl,--disable-auto-image-base" "-ffile-prefix-map=$root=src" "-I$generated" "$root\src\Archiver.Shell\ShellCommand.cpp" -o "$payload\Unfolva.Public.Shell.dll" -lole32 -lshlwapi -luuid -lshell32 -ladvapi32
 if ($LASTEXITCODE) { throw 'Could not compile the Explorer menu' }
 Copy-Item -LiteralPath "$Vendor\7z.exe","$Vendor\7z.dll" -Destination $engine
 Copy-Item -LiteralPath "$Vendor\7z2606-src.7z" -Destination $source
@@ -63,8 +72,8 @@ if ($LASTEXITCODE -eq 0 -and $commitTime -match '^\d+$') { $stamp=[DateTimeOffse
 Get-ChildItem $payload -Recurse -Force | ForEach-Object { $_.LastWriteTimeUtc=$stamp }
 # The wizard bitmaps are embedded as files too; their checkout time would otherwise differ per clone.
 Get-Item -LiteralPath "$root\assets\installer-header.bmp","$root\assets\installer-sidebar.bmp" | ForEach-Object { $_.LastWriteTimeUtc=$stamp }
-$setup=Join-Path $Work 'Unfolva-1.1.1-Public-Setup.exe'
-& $Nsis "/DPAYLOAD_DIR=$payload" "/DOUTPUT_FILE=$setup" "/DUNINSTALL_FILES=$Work\uninstall-files.nsh" "$root\installer\Public.nsi"
+$setup=Join-Path $Work 'Unfolva-1.1.2-Public-Setup.exe'
+& $Nsis "/DPAYLOAD_DIR=$payload" "/DOUTPUT_FILE=$setup" "/DUNINSTALL_FILES=$Work\uninstall-files.nsh" "/DOPEN_WITH_EXTENSIONS=$Work\open-with-extensions.nsh" "$root\installer\Public.nsi"
 if ($LASTEXITCODE) { throw 'Public installer compilation failed' }
 [pscustomobject]@{setup=$setup;payload=$payload;sha256=(Get-FileHash -LiteralPath $setup).Hash} |
     ConvertTo-Json | Set-Content -LiteralPath "$Work\build.json" -Encoding utf8

@@ -102,7 +102,7 @@ internal sealed class ArchiveSource : IDisposable
     }
 
     public static ArchiveSource Open(string source, long maxBytes, int maxEntries, string enginePath,
-        Action<WorkerEvent> emit, CancellationToken cancellation, TaskRecovery recovery)
+        Action<WorkerEvent> emit, CancellationToken cancellation, TaskRecovery recovery, bool reuseDecoded = true)
     {
         cancellation.ThrowIfCancellationRequested();
         var guard = new SafeOutput(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "Unfolva-Outer"));
@@ -121,8 +121,30 @@ internal sealed class ArchiveSource : IDisposable
         if (codec == null) return new(source, guard, source, input);
         input.Position = 0;
         bool singleFile = codec == "gzip" && !ArchiveFormats.IsGzipTar(source);
-        using var scratch = new SafeOutput(recovery.Workspace);
-        temp = System.IO.Path.Combine(scratch.Root, Guid.NewGuid().ToString("N") + ".decoded");
+        string cacheFolder = DecodedCache.Folder(System.IO.Path.GetTempPath()), cacheName = DecodedCache.Name(codec, source, input);
+        if (reuseDecoded && DecodedCache.TryOpen(cacheFolder, cacheName) is { } cached)
+        {
+            output = cached;
+            if (cached.Length > maxBytes) throw new ArchiveProblem("limit", "外层解压数据超过本次安全限额。");
+            int? cachedEntries = null;
+            bool usable = true;
+            // The TAR boundaries are checked again, as on every decoding; an entry that fails is decoded afresh.
+            if (!singleFile)
+                try { cachedEntries = TarBoundary.Validate(cached, maxEntries, cancellation); }
+                catch (ArchiveProblem ex) when (ex.Code != "limit") { usable = false; }
+            if (usable)
+            {
+                ArchiveItem? cachedEntry = singleFile ? new ArchiveItem(0, ArchiveFormats.GzipOutputName(source), cached.Length, input.Length, false, false,
+                    File.GetLastWriteTime(input.SafeFileHandle), false) : null;
+                cached.Position = 0;
+                return new(System.IO.Path.Combine(cacheFolder, cacheName), guard, source, input, cachedEntry, requiresTar: !singleFile, cached, cachedEntries);
+            }
+            cached.Dispose(); output = null;
+            input.Position = 0;
+        }
+        // Decoded in the cache folder under a recovery-tracked temporary name; kept under its cache name once validated.
+        using var scratch = SafeOutput.ExistingDirectory(cacheFolder);
+        temp = System.IO.Path.Combine(scratch.Root, ".ideorin-" + Guid.NewGuid().ToString("N") + ".partial");
             long count;
             int? tarEntries = null;
             output = scratch.CreateTemporaryFile(temp);
@@ -155,6 +177,7 @@ internal sealed class ArchiveSource : IDisposable
             }
             ArchiveItem? entry = singleFile ? new ArchiveItem(0, ArchiveFormats.GzipOutputName(source), count, input.Length, false, false,
                 File.GetLastWriteTime(input.SafeFileHandle), false) : null;
+            if (count <= DecodedCache.MaxBytes && DecodedCache.Keep(output, scratch.Root, cacheName)) temp = System.IO.Path.Combine(scratch.Root, cacheName);
             output.Position = 0;
             // Keep validated bytes and the original package pinned through extraction, including overwrite conflicts.
             return new(temp, guard, source, input, entry, requiresTar: !singleFile, output, tarEntries);
