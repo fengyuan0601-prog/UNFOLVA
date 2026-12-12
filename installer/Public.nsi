@@ -82,12 +82,17 @@ FunctionEnd
 ; A menu component that Explorer still had loaded at uninstall is parked here. A per-user
 ; uninstaller cannot schedule deletion at restart (that needs administrator rights), so it
 ; registers a one-time per-user RunOnce command instead, and every install or uninstall
-; also removes whatever is no longer in use.
-!define LEFTOVERS "$TEMP\Unfolva-Public-Leftovers"
+; also removes whatever is no longer in use. The folder sits beside the program folder, on the
+; same drive: a loaded file can only be renamed, and a move to another drive would copy it.
+!define LEFTOVERS "$INSTDIR-Leftovers"
+; Up to 1.1.1 the parked copy went to TEMP.
+!define OLD_LEFTOVERS "$TEMP\Unfolva-Public-Leftovers"
 !define RUNONCE "Software\Microsoft\Windows\CurrentVersion\RunOnce"
 !macro CleanLeftovers
   Delete "${LEFTOVERS}\*.*"
   RMDir "${LEFTOVERS}"
+  Delete "${OLD_LEFTOVERS}\*.*"
+  RMDir "${OLD_LEFTOVERS}"
 !macroend
 
 !macro CheckPublicPath
@@ -282,9 +287,9 @@ Section "Uninstall"
     CreateDirectory "${LEFTOVERS}"
     GetTempFileName $0 "${LEFTOVERS}"
     Delete "$0"
-    ClearErrors
-    Rename "$INSTDIR\Unfolva.Public.Shell.dll" "$0"
-    ${IfNot} ${Errors}
+    ; MoveFileEx without MOVEFILE_COPY_ALLOWED renames only; it never leaves a copy behind.
+    System::Call 'kernel32::MoveFileExW(w "$INSTDIR\Unfolva.Public.Shell.dll", w "$0", i 0) i.r1'
+    ${If} $1 != 0
       WriteRegStr HKCU "${RUNONCE}" "UnfolvaPublicCleanup" '"$SYSDIR\cmd.exe" /d /c rd /s /q "${LEFTOVERS}"'
     ${EndIf}
   ${EndIf}
