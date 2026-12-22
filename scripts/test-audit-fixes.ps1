@@ -1,4 +1,4 @@
-# Regression checks for the 1.1.1 audit fixes and the 1.1.2 fixes. Run with PowerShell 7 against a built payload:
+# Regression checks for the 1.1.1 audit fixes and the 1.1.2 and 1.1.4 fixes. Run with PowerShell 7 against a built payload:
 #   pwsh -File scripts/test-audit-fixes.ps1 -Payload <payload folder from build.json> -Scratch <new empty folder>
 # Exits 0 when every check passes. Only the Scratch folder is written; the OneDrive check is read-only.
 param(
@@ -169,6 +169,150 @@ $r = Invoke-Worker @{ Operation = 'test'; Archive = $tgz }
 $results['Integrity test decodes the source again'] = $r.Result.Success -and $r.Result.Completed -ge 2
 [Ideorin.Archiver.Core.DecodedCache]::Clear($Scratch)
 $results['Clearing removes the decoded entries'] = (Get-CacheEntries).Count -eq 0
+
+# ---- 1.1.4 ----
+$engine = Join-Path $Payload 'engine\7z.exe'
+$src = Join-Path $Scratch 'src114'; New-EmptyDir $src
+$one = Join-Path $src 'one.txt'; 'one' | Set-Content $one
+
+# Drive roots work as a destination. Only this uniquely named file is written there, and it is removed again.
+$drive = [IO.Path]::GetPathRoot($Scratch); $unique = 'unfolva-check-' + [guid]::NewGuid().ToString('N')
+$rootZip = Join-Path $Scratch 'root.zip'; New-Zip $rootZip @("$unique.txt") $when
+try {
+    $r = Invoke-Worker @{ Operation = 'extract'; Archive = $rootZip; Destination = $drive }
+    $results['Extract straight to a drive root'] = $r.Result.Success -and (Test-Path "$drive$unique.txt")
+    $r = Invoke-Worker @{ Operation = 'create'; Sources = @("$drive$unique.txt"); Destination = "$drive$unique.zip" }
+    $results['Create an archive in a drive root'] = $r.Result.Success -and (Test-Path "$drive$unique.zip")
+} finally { foreach ($file in "$drive$unique.txt", "$drive$unique.zip") { if (Test-Path $file) { Remove-Item $file } } }
+$results['Drive root holds no leftover guard'] = @(Get-ChildItem $drive -Force -Filter '.unfolva-guard-*').Count -eq 0
+
+# A wrong password asks again; damage after the password has proved right does not.
+foreach ($case in @(@('headers.7z', @('-mhe=on')), @('data.7z', @()), @('aes.zip', @('-mem=AES256')), @('crypto.zip', @()))) {
+    $path = Join-Path $Scratch $case[0]; & $engine a -pright @($case[1]) -- $path $one | Out-Null
+    $r = Invoke-Worker @{ Operation = 'extract'; Archive = $path; Password = 'wrong'; Destination = (Join-Path $Scratch 'out-pw') }
+    $good = Invoke-Worker @{ Operation = 'test'; Archive = $path; Password = 'right' }
+    $results["Wrong password reported as such: $($case[0])"] = $r.Result.Code -eq 'password' -and $good.Result.Success
+}
+$bad = Join-Path $Scratch 'damaged.7z'; $noise = Join-Path $src 'noise.bin'; [IO.File]::WriteAllBytes($noise, [Security.Cryptography.RandomNumberGenerator]::GetBytes(200KB))
+& $engine a -pright -mhe=on -ms=off -- $bad $noise | Out-Null
+$bytes = [IO.File]::ReadAllBytes($bad); $bytes[50000] = $bytes[50000] -bxor 255; [IO.File]::WriteAllBytes($bad, $bytes)
+$results['Damage behind a proven password is still an integrity failure'] = (Invoke-Worker @{ Operation = 'test'; Archive = $bad; Password = 'right' }).Result.Code -eq 'integrity'
+
+# Conflicts on paths beyond 260 characters.
+$deep = Join-Path $Scratch ('long\' + ((1..6 | ForEach-Object { 'n' * 40 }) -join '\'))
+foreach ($mode in 'Rename', 'Skip', 'Overwrite') {
+    $null = Invoke-Worker @{ Operation = 'extract'; Archive = $timeZip; Destination = "$deep\$mode" }
+    $r = Invoke-Worker @{ Operation = 'extract'; Archive = $timeZip; Destination = "$deep\$mode"; Conflict = $mode }
+    $results["Long path, second extraction: $mode"] = $r.Result.Success -and @(Get-ChildItem -LiteralPath "\\?\$deep\$mode").Count -eq $(if ($mode -eq 'Rename') { 2 } else { 1 })
+}
+
+# Entries that share a Windows name are all kept, under every policy, and repeat extraction is stable.
+$dup = Join-Path $Scratch 'collide.zip'; New-Zip $dup @('A.txt', 'a.txt', 'a (2).txt', 'x:y.txt', 'x_y.txt') $when
+foreach ($mode in 'Rename', 'Skip', 'Overwrite') {
+    $out = Join-Path $Scratch "out-collide-$mode"; New-EmptyDir $out
+    $r = Invoke-Worker @{ Operation = 'extract'; Archive = $dup; Destination = $out; Conflict = $mode }
+    $texts = (Get-ChildItem -LiteralPath $out | ForEach-Object { Get-Content -Raw -LiteralPath $_.FullName } | Sort-Object -Unique -CaseSensitive).Count
+    $results["Names that collide inside one archive are all kept: $mode"] = $r.Result.Success -and $texts -eq 5 -and $r.Result.Completed -eq 5
+}
+$r = Invoke-Worker @{ Operation = 'extract'; Archive = $dup; Destination = $out; Conflict = 'Overwrite' }
+$results['Overwriting again adds no files'] = $r.Result.Success -and @(Get-ChildItem -LiteralPath $out).Count -eq 5
+
+# "./" and doubled slashes are harmless; ".." behind them is still refused.
+$dots = Join-Path $Scratch 'dots.zip'; New-Zip $dots @('./a.txt', './d//b.txt') $when
+$out = Join-Path $Scratch 'out-dots'; New-EmptyDir $out
+$results['ZIP names with ./ and //'] = (Invoke-Worker @{ Operation = 'extract'; Archive = $dots; Destination = $out }).Result.Success -and (Get-Files $out) -eq 'a.txt|d\b.txt'
+foreach ($name in './../evil.txt', 'd/./../../evil.txt', '/evil.txt', './/../evil.txt') {
+    New-Zip $dots @($name) $when
+    $results["Still refused: $name"] = (Invoke-Worker @{ Operation = 'extract'; Archive = $dots; Destination = $out }).Result.Code -eq 'unsafe-path'
+}
+
+# TAR endings and links.
+function New-TarHeader([string]$name, [int]$size, [char]$type, [string]$link) {
+    $h = [byte[]]::new(512); $put = { param($s, $o) [Text.Encoding]::ASCII.GetBytes($s).CopyTo($h, $o) }
+    & $put $name 0; & $put '0000644' 100; & $put '0000000' 108; & $put '0000000' 116; & $put ([Convert]::ToString($size, 8).PadLeft(11, '0')) 124
+    & $put '14000000000' 136; & $put '        ' 148; $h[156] = [byte]$type; & $put $link 157; & $put "ustar`0" 257; & $put '00' 263
+    $sum = 0; foreach ($b in $h) { $sum += $b }; & $put ([Convert]::ToString($sum, 8).PadLeft(6, '0') + "`0 ") 148; , $h
+}
+$data = [byte[]]::new(512); [Text.Encoding]::ASCII.GetBytes('hello').CopyTo($data, 0); $zero = [byte[]]::new(512)
+$body = (New-TarHeader 'p/a.txt' 5 '0' '') + $data + (New-TarHeader 'p/b.txt' 5 '0' '') + $data
+$tars = [ordered]@{ 'one-block' = $body + $zero; 'no-end' = $body; 'link' = $body + (New-TarHeader 'p/latest' 0 '2' 'a.txt') + $zero + $zero
+    'cut' = $body[0..1300]; 'tail' = $body + $zero + $zero + $data; 'only-link' = (New-TarHeader 'p/latest' 0 '2' 'a.txt') + $zero + $zero }
+$tarResult = @{}
+foreach ($name in $tars.Keys) {
+    $path = Join-Path $Scratch "$name.tar"; [IO.File]::WriteAllBytes($path, [byte[]]$tars[$name]); $out = Join-Path $Scratch "out-tar-$name"; New-EmptyDir $out
+    $tarResult[$name] = (Invoke-Worker @{ Operation = 'extract'; Archive = $path; Destination = $out }).Result
+}
+$results['TAR with one zero block'] = $tarResult['one-block'].Success -and (Get-Files "$Scratch\out-tar-one-block") -eq 'p\a.txt|p\b.txt'
+$results['TAR without an end marker extracts and says so'] = $tarResult['no-end'].Success -and $tarResult['no-end'].Message -match '可能不完整' -and (Get-Files "$Scratch\out-tar-no-end") -eq 'p\a.txt|p\b.txt'
+$results['TAR cut inside an entry is refused'] = $tarResult['cut'].Code -eq 'integrity'
+$results['TAR with data after its end is refused'] = $tarResult['tail'].Code -eq 'integrity'
+$results['Archive with a link: the rest is extracted, the link counted'] = $tarResult['link'].Success -and $tarResult['link'].Message -match '1 个是链接' -and (Get-Files "$Scratch\out-tar-link") -eq 'p\a.txt|p\b.txt'
+$results['Archive with a link can be tested'] = (Invoke-Worker @{ Operation = 'test'; Archive = "$Scratch\link.tar" }).Result.Success
+$results['Nothing but links is refused'] = $tarResult['only-link'].Code -eq 'unsafe-link'
+
+# Plain .xz and .bz2 hold one file; a TAR inside is still opened as a TAR; a damaged one fails.
+foreach ($type in 'xz', 'bzip2') {
+    $path = "$one.$(if ($type -eq 'xz') { 'xz' } else { 'bz2' })"; & $engine a "-t$type" -- $path $one | Out-Null
+    $out = Join-Path $Scratch "out-$type"; New-EmptyDir $out
+    $first = Invoke-Worker @{ Operation = 'list'; Archive = $path }; $r = Invoke-Worker @{ Operation = 'extract'; Archive = $path; Destination = $out }
+    $results["Single-file $type"] = $first.Result.Items.Count -eq 1 -and $r.Result.Success -and (Get-FileHash "$out\one.txt").Hash -eq (Get-FileHash $one).Hash
+}
+$path = Join-Path $Scratch 'plain-name.xz'; & $engine a -txz -- $path "$Scratch\one-block.tar" | Out-Null
+$results['TAR inside a plain .xz is listed as a TAR'] = (Invoke-Worker @{ Operation = 'list'; Archive = $path }).Result.Items.Count -eq 2
+$path = Join-Path $Scratch 'not-a.tar.xz'; & $engine a -txz -- $path $one | Out-Null
+$results['A .tar.xz without a TAR is refused'] = -not (Invoke-Worker @{ Operation = 'list'; Archive = $path }).Result.Success
+
+# Clear reports.
+$fake = Join-Path $Scratch 'fake.zip'; 'not an archive' | Set-Content $fake
+$r = Invoke-Worker @{ Operation = 'list'; Archive = $fake }
+$results['A file that is no archive is named as such'] = $r.Result.Code -eq 'format' -and $r.Result.Message -match '无法识别'
+# Errors raised by .NET itself carry their code in HResult; disk full must keep its own message.
+$errorCode = [Ideorin.Archiver.Core.SafeOutput].GetMethod('WindowsError', [Reflection.BindingFlags]'NonPublic,Static')
+$results['Windows error codes are read from .NET exceptions'] = $errorCode.Invoke($null, @([IO.IOException]::new('x', 0x80070070))) -eq 112 -and
+    $errorCode.Invoke($null, @([IO.FileNotFoundException]::new())) -eq 2 -and $errorCode.Invoke($null, @([IO.IOException]::new('x'))) -eq 0
+$results['A file that is gone is reported as such'] = (Invoke-Worker @{ Operation = 'list'; Archive = "$Scratch\gone.zip" }).Result.Code -eq 'not-found'
+$out = Join-Path $Scratch 'out-ro'; $null = Invoke-Worker @{ Operation = 'extract'; Archive = $timeZip; Destination = $out }
+Set-ItemProperty "$out\ok.txt" IsReadOnly $true
+$r = Invoke-Worker @{ Operation = 'extract'; Archive = $timeZip; Destination = $out; Conflict = 'Overwrite' }
+Set-ItemProperty "$out\ok.txt" IsReadOnly $false
+$results['Read-only target is named and kept'] = $r.Result.Code -eq 'access' -and $r.Result.FailedEntry -eq 'ok.txt' -and $r.Result.Message -match '只读'
+
+# Volumes next to other files; a real gap is still reported.
+$split = Join-Path $Scratch 'vol.7z'; & $engine a -v60k -- $split $noise | Out-Null
+foreach ($suffix in '20261211123456', '20261211') { 'note' | Set-Content "$split.$suffix" }
+$results['Volumes beside date-named files'] = (Invoke-Worker @{ Operation = 'test'; Archive = "$split.001" }).Result.Success
+Move-Item "$split.002" "$split.hidden"
+$results['A missing middle volume is reported'] = (Invoke-Worker @{ Operation = 'list'; Archive = "$split.001" }).Result.Code -eq 'missing-volume'
+
+# Creation: names with a leading space, files other programs write or lock, progress.
+$odd = Join-Path $src 'odd'; $null = New-Item -ItemType Directory "$odd\ sub"
+foreach ($file in "$odd\ lead.txt", "$odd\ sub\ x.txt") { [IO.File]::WriteAllText($file, 'x') }
+$r = Invoke-Worker @{ Operation = 'create'; Sources = @("$odd\ lead.txt", "$odd\ sub"); Destination = "$Scratch\odd.zip" }
+$out = Join-Path $Scratch 'out-odd'; $x = Invoke-Worker @{ Operation = 'extract'; Archive = "$Scratch\odd.zip"; Destination = $out }
+$results['Names with a leading space'] = $r.Result.Success -and $x.Result.Success -and (Get-Files $out) -eq ' lead.txt| sub\ x.txt'
+$busy = Join-Path $src 'busy'; $null = New-Item -ItemType Directory $busy; $log = [IO.File]::Open("$busy\open.log", 'Create', 'ReadWrite', 'ReadWrite')
+try {
+    $log.Write([byte[]](65, 66, 67)); $log.Flush()
+    $r = Invoke-Worker @{ Operation = 'create'; Sources = @($busy); Destination = "$Scratch\busy.zip" }
+    $results['A file being written is archived and counted'] = $r.Result.Success -and $r.Result.Message -match '1 个文件正被其他程序写入'
+} finally { $log.Dispose() }
+$lock = [IO.File]::Open("$busy\open.log", 'Open', 'ReadWrite', 'None')
+try {
+    $r = Invoke-Worker @{ Operation = 'create'; Sources = @($busy); Destination = "$Scratch\locked.zip" }
+    $results['A locked file stops creation and is named'] = $r.Result.Code -eq 'in-use' -and $r.Result.Message -match 'open\.log' -and !(Test-Path "$Scratch\locked.zip")
+} finally { $lock.Dispose() }
+$big = Join-Path $src 'big'; $null = New-Item -ItemType Directory $big
+1..12 | ForEach-Object { [IO.File]::WriteAllBytes("$big\$_.bin", [Security.Cryptography.RandomNumberGenerator]::GetBytes(8MB)) }
+foreach ($format in 'zip', '7z') {
+    $r = Invoke-WorkerAll @{ Operation = 'create'; Sources = @($big); Destination = "$Scratch\big.$format"; Format = $format; Password = 'pass%word' }
+    $percents = @($r.Lines | ForEach-Object { ($_ | ConvertFrom-Json).Percent } | Where-Object { $null -ne $_ })
+    $results["Creation reports rising progress: $format"] = $r.Result.Success -and $percents.Count -ge 4 -and $percents[-1] -le 100 -and -not (Compare-Object $percents @($percents | Sort-Object) -SyncWindow 0)
+}
+$out = Join-Path $Scratch 'out-big'
+$r = Invoke-WorkerAll @{ Operation = 'extract'; Archive = "$Scratch\big.zip"; Destination = $out; Password = 'pass%word' }
+$percents = @($r.Lines | ForEach-Object { ($_ | ConvertFrom-Json).Percent } | Where-Object { $null -ne $_ })
+$results['Extraction reports progress up to 100'] = $r.Result.Success -and $percents[-1] -eq 100
+$results['No temporary files left behind'] = @(Get-ChildItem -LiteralPath $Scratch -Recurse -Force -File | Where-Object { $_.Name -like '.ideorin-*' -or $_.Name -like '.unfolva-guard-*' -or $_.Name -like '*.jsonl' }).Count -eq 0
 
 $failed = 0
 foreach ($check in $results.GetEnumerator()) {

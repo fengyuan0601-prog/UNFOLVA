@@ -12,12 +12,15 @@ internal sealed class ArchiveSource : IDisposable
     public ArchiveItem? SingleFile { get; }
     public bool RequiresTar { get; }
     public int? TarEntries { get; private set; }
+    /// <summary>The TAR has no end marker, so it may have been cut off.</summary>
+    public bool MissingEnd { get; private set; }
     public FileStream? DecodedStream { get; }
     private readonly SafeOutput guard;
     private readonly List<(string Path, FileStream Stream)> parts;
     private ArchiveSource(string path, SafeOutput guard, string originalPath, FileStream original, ArchiveItem? singleFile = null,
-        bool requiresTar = false, FileStream? decodedStream = null, int? tarEntries = null)
+        bool requiresTar = false, FileStream? decodedStream = null, int? tarEntries = null, bool missingEnd = false)
     {
+        MissingEnd = missingEnd;
         Path = path; this.guard = guard; SingleFile = singleFile; RequiresTar = requiresTar;
         DecodedStream = decodedStream; TarEntries = tarEntries; parts = [(originalPath, original)];
     }
@@ -37,7 +40,15 @@ internal sealed class ArchiveSource : IDisposable
             : length >= 2 && header[0] == 'P' && header[1] == 'K' ? NativeArchive.Format.Zip
             : NativeArchive.Format.Tar;
         if (format == NativeArchive.Format.Tar && !RequiresTar)
-            TarEntries = TarBoundary.Validate(input, request.MaxEntries, cancellation);
+        {
+            // An empty TAR is all zeros and has no header to recognise.
+            if (!first.Path.EndsWith(".tar", StringComparison.OrdinalIgnoreCase) && !TarBoundary.StartsWithHeader(input))
+                throw new ArchiveProblem("format", "无法识别此文件：它不是启匣支持的压缩包，或文件已损坏。");
+            TarEntries = TarBoundary.Validate(input, request.MaxEntries, cancellation, out bool missingEnd);
+            MissingEnd = missingEnd;
+        }
+        // The decoder expects an end marker; supply the one the file lacks.
+        if (MissingEnd) input = new ZeroTailStream(input);
         if (format == NativeArchive.Format.SevenZip && Regex.Match(first.Path, @"^(.*\.7z\.)(0+\d)$", RegexOptions.IgnoreCase) is { Success: true } numeric)
         {
             for (int index = 2; ; index++)
@@ -120,24 +131,27 @@ internal sealed class ArchiveSource : IDisposable
             : length >= 4 && magic[..4].SequenceEqual(new byte[] { 0x28, 0xb5, 0x2f, 0xfd }) ? "zstd" : null;
         if (codec == null) return new(source, guard, source, input);
         input.Position = 0;
-        bool singleFile = codec == "gzip" && !ArchiveFormats.IsGzipTar(source);
+        // Named TARs must hold a TAR. A plain .gz is one file. A plain .bz2, .xz or .zst is a TAR if it holds one, otherwise one file.
+        bool SingleFile(Stream decoded) => codec == "gzip" ? !ArchiveFormats.IsGzipTar(source)
+            : !ArchiveFormats.IsCompressedTar(source) && !TarBoundary.StartsWithHeader(decoded);
         string cacheFolder = DecodedCache.Folder(System.IO.Path.GetTempPath()), cacheName = DecodedCache.Name(codec, source, input);
         if (reuseDecoded && DecodedCache.TryOpen(cacheFolder, cacheName) is { } cached)
         {
             output = cached;
             if (cached.Length > maxBytes) throw new ArchiveProblem("limit", "外层解压数据超过本次安全限额。");
             int? cachedEntries = null;
-            bool usable = true;
+            bool usable = true, cachedMissingEnd = false, cachedSingle = SingleFile(cached);
+            cached.Position = 0;
             // The TAR boundaries are checked again, as on every decoding; an entry that fails is decoded afresh.
-            if (!singleFile)
-                try { cachedEntries = TarBoundary.Validate(cached, maxEntries, cancellation); }
+            if (!cachedSingle)
+                try { cachedEntries = TarBoundary.Validate(cached, maxEntries, cancellation, out cachedMissingEnd); }
                 catch (ArchiveProblem ex) when (ex.Code != "limit") { usable = false; }
             if (usable)
             {
-                ArchiveItem? cachedEntry = singleFile ? new ArchiveItem(0, ArchiveFormats.GzipOutputName(source), cached.Length, input.Length, false, false,
+                ArchiveItem? cachedEntry = cachedSingle ? new ArchiveItem(0, ArchiveFormats.SingleOutputName(source), cached.Length, input.Length, false, false,
                     File.GetLastWriteTime(input.SafeFileHandle), false) : null;
                 cached.Position = 0;
-                return new(System.IO.Path.Combine(cacheFolder, cacheName), guard, source, input, cachedEntry, requiresTar: !singleFile, cached, cachedEntries);
+                return new(System.IO.Path.Combine(cacheFolder, cacheName), guard, source, input, cachedEntry, requiresTar: !cachedSingle, cached, cachedEntries, cachedMissingEnd);
             }
             cached.Dispose(); output = null;
             input.Position = 0;
@@ -147,6 +161,7 @@ internal sealed class ArchiveSource : IDisposable
         temp = System.IO.Path.Combine(scratch.Root, ".ideorin-" + Guid.NewGuid().ToString("N") + ".partial");
             long count;
             int? tarEntries = null;
+            bool missingEnd = false, singleFile;
             output = scratch.CreateTemporaryFile(temp);
             recovery.TrackFile(temp, output);
             {
@@ -173,14 +188,15 @@ internal sealed class ArchiveSource : IDisposable
                 if (codec == "gzip") ValidateGzipHeader(input, cancellation);
                 DecodeWithEngine(enginePath, codec, source, Copy, cancellation);
                 output.Flush(); count = output.Length;
-                if (!singleFile) { output.Position = 0; tarEntries = TarBoundary.Validate(output, maxEntries, cancellation); }
+                singleFile = SingleFile(output);
+                if (!singleFile) { output.Position = 0; tarEntries = TarBoundary.Validate(output, maxEntries, cancellation, out missingEnd); }
             }
-            ArchiveItem? entry = singleFile ? new ArchiveItem(0, ArchiveFormats.GzipOutputName(source), count, input.Length, false, false,
+            ArchiveItem? entry = singleFile ? new ArchiveItem(0, ArchiveFormats.SingleOutputName(source), count, input.Length, false, false,
                 File.GetLastWriteTime(input.SafeFileHandle), false) : null;
             if (count <= DecodedCache.MaxBytes && DecodedCache.Keep(output, scratch.Root, cacheName)) temp = System.IO.Path.Combine(scratch.Root, cacheName);
             output.Position = 0;
             // Keep validated bytes and the original package pinned through extraction, including overwrite conflicts.
-            return new(temp, guard, source, input, entry, requiresTar: !singleFile, output, tarEntries);
+            return new(temp, guard, source, input, entry, requiresTar: !singleFile, output, tarEntries, missingEnd);
         }
         catch { try { output?.Dispose(); input?.Dispose(); } finally { guard.Dispose(); } throw; }
     }

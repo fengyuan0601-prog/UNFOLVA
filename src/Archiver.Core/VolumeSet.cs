@@ -4,8 +4,8 @@ namespace Ideorin.Archiver.Core;
 
 public static partial class VolumeSet
 {
-    [GeneratedRegex(@"^(.*\.7z)\.(\d{3,})$", RegexOptions.IgnoreCase)] private static partial Regex Seven();
-    [GeneratedRegex(@"^(.*)\.part(\d+)\.rar$", RegexOptions.IgnoreCase)] private static partial Regex Rar();
+    [GeneratedRegex(@"^(.*\.7z)\.(\d{3,6})$", RegexOptions.IgnoreCase)] private static partial Regex Seven();
+    [GeneratedRegex(@"^(.*)\.part(\d{1,6})\.rar$", RegexOptions.IgnoreCase)] private static partial Regex Rar();
     [GeneratedRegex(@"^(.*)\.r(\d{2,})$", RegexOptions.IgnoreCase)] private static partial Regex OldRar();
     public static string Resolve(string file)
     {
@@ -31,11 +31,14 @@ public static partial class VolumeSet
         string first = Make(1);
         if (!File.Exists(first)) throw new ArchiveProblem("missing-volume", "缺少首卷：" + Path.GetFileName(first));
         var regex = new Regex("^" + Regex.Escape(Path.GetFileName(stem)) + (rar ? @"\.part(\d+)\.rar$" : @"\.(\d+)$"), RegexOptions.IgnoreCase);
-        var numbers = Directory.EnumerateFiles(Path.GetDirectoryName(first)!).Select(Path.GetFileName)
-            .Select(n => regex.Match(n!)).Where(x => x.Success).Select(x => int.Parse(x.Groups[1].Value)).ToArray();
-        // The last missing volume can only be detected by the decoder, not by filenames.
-        for (int n = 1; n <= numbers.Max(); n++)
-            if (!File.Exists(Make(n))) throw new ArchiveProblem("missing-volume", "缺少分卷：" + Path.GetFileName(Make(n)));
+        var suffixes = Directory.EnumerateFiles(Path.GetDirectoryName(first)!).Select(Path.GetFileName)
+            .Select(n => regex.Match(n!)).Where(x => x.Success).Select(x => x.Groups[1].Value).ToHashSet(StringComparer.Ordinal);
+        int next = 1;
+        while (suffixes.Contains(next.ToString(new string('0', digits.Length)))) next++;
+        // A number as wide as the first volume's and beyond the unbroken run means one is missing. Wider numbers are
+        // other files, such as a copy named with a date. The last missing volume can only be detected by the decoder.
+        if (suffixes.Any(s => s.Length == digits.Length && int.Parse(s, System.Globalization.CultureInfo.InvariantCulture) > next))
+            throw new ArchiveProblem("missing-volume", "缺少分卷：" + Path.GetFileName(Make(next)));
         return first;
     }
     public static string[] Distinct(IEnumerable<string> files) => files.Select(Resolve).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();

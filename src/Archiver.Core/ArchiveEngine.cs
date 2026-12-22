@@ -38,22 +38,17 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
             for (int id = 0; id < count; ++id)
             {
                 var item = source.SingleFile ?? archive!.GetItem(id);
-                if (source.TarEntries.HasValue)
-                {
-                    string key = item.Key;
-                    int offset = 0;
-                    while (key.Length - offset > 2 && key.AsSpan(offset).StartsWith("./", StringComparison.Ordinal)) offset += 2;
-                    item = item with { Key = key[offset..] };
-                }
-                entries[id] = item;
+                string key = SafeOutput.CleanEntryKey(item.Key);
+                entries[id] = item = key == item.Key ? item : item with { Key = key };
                 declared = checked(declared + Math.Max(0, item.Size));
             }
-            bool IsRoot(ArchiveItem entry) => source.TarEntries.HasValue && entry.Directory && !entry.Link && entry.Key is "." or "./";
+            bool IsRoot(ArchiveItem entry) => entry.Directory && !entry.Link && entry.Key == ".";
+            string endNote = source.MissingEnd ? "；TAR 缺少结束标记，文件可能不完整" : "";
             if (request.Operation == "list")
             {
                 var visible = entries.Where(e => !IsRoot(e)).ToArray();
                 return new() { Kind = "result", Success = true, Path = path, ArchiveStamp = stamp, Items = visible,
-                    Message = $"{visible.Length:N0} 个条目 · {Display.Bytes(declared)}" };
+                    Message = $"{visible.Length:N0} 个条目 · {Display.Bytes(declared)}{endNote}" };
             }
             if (request.Operation is not ("extract" or "test")) throw new ArchiveProblem("request", "未知操作。");
             bool testing = request.Operation == "test";
@@ -62,26 +57,74 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
             if (selected != null && (selected.Count == 0 || selected.Any(i => i < 0 || i >= entries.Length || IsRoot(entries[i]))))
                 throw new ArchiveProblem("selection", "请选择压缩包中的有效条目。");
             var items = entries.Where(e => !IsRoot(e) && (selected == null || selected.Contains(e.Id))).ToArray();
+            // Links are never created. The rest of the archive is still extracted, and the result says how many were left out.
+            int links = items.Count(e => e.Link);
+            if (links > 0)
+            {
+                if (links == items.Length)
+                    throw new ArchiveProblem("unsafe-link", "所选内容都是链接或特殊条目。为安全起见，启匣不创建链接。") { Entry = items[0].Key, EntryId = items[0].Id };
+                items = items.Where(e => !e.Link).ToArray();
+                skipped = links;
+            }
             var done = request.Done?.ToHashSet();
             if (done != null && (testing || request.ExpectedArchiveStamp == null || done.Any(i => i < 0 || i >= entries.Length)))
                 throw new ArchiveProblem("request", "续做请求无效。");
             long declaredForOperation = archive?.Solid == true
                 ? declared : items.Aggregate(0L, (sum, e) => checked(sum + Math.Max(0, e.Size)));
             if (declaredForOperation > request.MaxBytes) throw new ArchiveProblem("limit", "声明的解压体积超过本次安全限额，可在解压对话框调整。");
-            int renamedEntries = 0;
+            int renamedEntries = 0, numberedEntries = 0;
             for (int i = 0; i < items.Length; i++)
             {
                 var item = items[i];
                 currentEntry = item.Key; currentEntryId = item.Id;
-                if (item.Link) throw new ArchiveProblem("unsafe-link", "压缩包包含链接或特殊条目，普通解压拒绝此条目：" + item.Key);
                 string mapped = SafeOutput.MapEntryKey(item.Key, out bool changed);
-                if (changed) { renamedEntries++; items[i] = entries[item.Id] = item with { Key = mapped }; }
+                if (changed) { renamedEntries++; items[i] = item with { Key = mapped }; }
+            }
+            // Different entries can end up with one Windows name ("A.txt" and "a.txt", "a:b" and "a_b"). Number the later
+            // ones here, so the conflict policy only ever decides about files that were on disk before. Entries that repeat
+            // the very same name are versions of one file and still follow the policy.
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // every name in this archive
+            var folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in items)
+            {
+                string name = item.Key.TrimEnd('/');
+                names.Add(name);
+                if (item.Directory) folders.Add(name);
+                for (int slash = name.LastIndexOf('/'); slash > 0 && folders.Add(name[..slash]); slash = name.LastIndexOf('/', slash - 1)) names.Add(name[..slash]);
+            }
+            var owners = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase); // name on disk -> name in the archive
+            var assigned = new Dictionary<string, string>(StringComparer.Ordinal);         // name in the archive -> name on disk
+            var nextNumber = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < items.Length; i++)
+            {
+                var item = items[i];
+                string original = entries[item.Id].Key, name = item.Key;
+                if (item.Directory) { entries[item.Id] = item; continue; }
+                if (!assigned.TryGetValue(original, out string? final))
+                {
+                    final = name;
+                    if (folders.Contains(name) || !owners.TryAdd(name, original))
+                    {
+                        int dot = name.LastIndexOf('.'), slash = name.LastIndexOf('/');
+                        if (dot <= slash + 1) dot = name.Length;
+                        int number = nextNumber.GetValueOrDefault(name, 2);
+                        do final = $"{name[..dot]} ({number++}){name[dot..]}"; while (!names.Add(final));
+                        nextNumber[name] = number; // keeps thousands of colliding names from being tried again and again
+                        owners.Add(final, original);
+                    }
+                    assigned.Add(original, final);
+                }
+                if (final != name) numberedEntries++;
+                items[i] = entries[item.Id] = item with { Key = final };
             }
             currentEntry = null; currentEntryId = null;
             // The stamp lets a retry of this task skip what this attempt writes.
             if (!testing) emit(new() { Message = "正在解压…", ArchiveStamp = stamp });
             byte[]? zoneIdentifier = testing ? null : source.GetZoneIdentifier();
             using var output = new SafeOutput(root);
+            // FAT32 and exFAT cannot hold the marker. Extract as Explorer does, and say that the marker is not kept.
+            bool markerLost = zoneIdentifier != null && !output.SupportsOriginMarker;
+            if (markerLost) zoneIdentifier = null;
             foreach (var directory in items.Where(e => e.Directory))
             {
                 ct.ThrowIfCancellationRequested();
@@ -109,6 +152,8 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
             completed += items.Count(e => !e.Directory && done?.Contains(e.Id) == true); // written by an earlier attempt
             var position = new Dictionary<int, int>(order.Length);
             for (int k = 0; k < order.Length; k++) position[order[k]] = k;
+            long totalBytes = order.Any(id => entries[id].Size < 0) ? 0 : order.Sum(id => entries[id].Size);
+            int? Percent(long done) => totalBytes > 0 ? (int)Math.Clamp(done * 100d / totalBytes, 0, 100) : null;
             var gate = new object(); // guards bytes, completed and skipped, and orders events
             using var spareJournal = new TaskRecovery();
             var journals = new[] { recovery, spareJournal };
@@ -160,13 +205,18 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
                         var p = group[index];
                         // Without overwrite the rename refuses any existing name, so only overwrite needs this check.
                         if (overwrite && File.Exists(p.Target)) SafeOutput.RejectReparse(p.Target);
-                        SafeOutput.CommitGroupFile(p.Stream, p.Target, overwrite);
+                        try { SafeOutput.CommitGroupFile(p.Stream, p.Target, overwrite); }
+                        catch (IOException ex) when (overwrite && SafeOutput.WindowsError(ex) is 5 or 32 or 33)
+                        {
+                            throw new ArchiveProblem("access", $"无法覆盖“{p.Key}”：它是只读文件，或正被其他程序使用。请取消只读或关闭占用它的程序后重试。") { Entry = p.Key, EntryId = p.Id };
+                        }
                         p.Stream.Dispose();
                         lock (gate)
                         {
                             bytes = checked(bytes + p.Size);
                             completed++;
-                            emit(new() { Message = p.Key, Bytes = Math.Max(bytes, Interlocked.Read(ref queuedBytes)), Completed = completed, Skipped = skipped, Path = p.Target, CommittedEntryId = p.Id });
+                            long shown = Math.Max(bytes, Interlocked.Read(ref queuedBytes));
+                            emit(new() { Message = p.Key, Bytes = shown, Percent = Percent(shown), Completed = completed, Skipped = skipped, Path = p.Target, CommittedEntryId = p.Id });
                         }
                     }
                 }
@@ -257,7 +307,7 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
                 if (now - lastReport > 120)
                 {
                     lastReport = now;
-                    lock (gate) emit(new() { Message = active.Key, Bytes = queuedBytes + current, Completed = completed, Skipped = skipped });
+                    lock (gate) emit(new() { Message = active.Key, Bytes = queuedBytes + current, Percent = Percent(queuedBytes + current), Completed = completed, Skipped = skipped });
                 }
             }
             unsafe void WriteNative(nint buffer, int length) => Write(new ReadOnlySpan<byte>((void*)buffer, length));
@@ -284,7 +334,7 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
                     {
                         bytes = checked(bytes + current);
                         if (skip) skipped++; else completed++;
-                        emit(new() { Message = active.Key, Bytes = queuedBytes, Completed = completed, Skipped = skipped, Path = null, VerifiedEntryId = testing ? active.Id : null });
+                        emit(new() { Message = active.Key, Bytes = queuedBytes, Percent = Percent(queuedBytes), Completed = completed, Skipped = skipped, Path = null, VerifiedEntryId = testing ? active.Id : null });
                     }
                 }
                 currentEntry = null; currentEntryId = null;
@@ -318,11 +368,19 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
             }
             return new() { Kind = "result", Success = true, Path = testing ? path : root, Bytes = bytes, Completed = completed, Skipped = skipped,
                 Message = $"{(testing ? "校验完成" : "解压完成")}：{completed:N0} 个条目，跳过 {skipped:N0} 个"
-                    + (renamedEntries > 0 && !testing ? $"；{renamedEntries:N0} 个名称含 Windows 不支持的字符，已改用可保存的名称" : "") };
+                    + (links > 0 ? $"；其中 {links:N0} 个是链接，为安全起见未{(testing ? "校验" : "创建")}" : "")
+                    + (renamedEntries > 0 && !testing ? $"；{renamedEntries:N0} 个名称含 Windows 不支持的字符，已改用可保存的名称" : "")
+                    + (numberedEntries > 0 && !testing ? $"；{numberedEntries:N0} 个文件与包内其他文件重名（Windows 不区分大小写），已加编号保存" : "")
+                    + (markerLost ? "；目标磁盘不支持来源标记，“来自互联网”的标记未保留" : "")
+                    + endNote };
         }
         catch (OperationCanceledException) { return Failure("cancelled", $"已取消；已完成 {completed} 个条目，保留已完成文件。"); }
         catch (Exception) when (ct.IsCancellationRequested) { return Failure("cancelled", $"已取消；已完成 {completed} 个条目，保留已完成文件。"); }
-        catch (ArchiveProblem ex) { return Failure(ex.Code, ex.Message); }
+        catch (ArchiveProblem ex)
+        {
+            if (ex.Entry != null) { currentEntry = ex.Entry; currentEntryId = ex.EntryId; }
+            return Failure(ex.Code, ex.Message);
+        }
         catch (UnauthorizedAccessException) { return Failure("access", "没有读取源文件或写入目标目录的权限。"); }
         catch (EndOfStreamException) { return Failure("format", "压缩包提前结束，请检查文件和分卷是否完整。"); }
         catch (Exception ex) when (ex is InvalidDataException)
@@ -332,10 +390,10 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
                 ? Failure("format", "无法读取压缩包目录，请检查文件格式与完整性。")
                 : Failure("integrity", $"无法读取或校验条目：{currentEntry}");
         }
-        catch (IOException ex) when ((ex.HResult & 0xffff) is 39 or 112)
-        {
-            return Failure("disk-full", "磁盘剩余空间不足。");
-        }
+        catch (IOException ex) when (SafeOutput.WindowsError(ex) is 39 or 112) { return Failure("disk-full", "磁盘剩余空间不足。"); }
+        catch (IOException ex) when (SafeOutput.WindowsError(ex) is 2 or 3) { return Failure("not-found", "找不到文件或文件夹，它可能已被移动、改名或删除。"); }
+        catch (IOException ex) when (SafeOutput.WindowsError(ex) is 5 or 19) { return Failure("access", "没有读取源文件或写入目标目录的权限。"); }
+        catch (IOException ex) when (SafeOutput.WindowsError(ex) is 32 or 33) { return Failure("in-use", "文件正被其他程序使用。请关闭占用它的程序后重试。"); }
         catch (IOException) { return Failure("io", "文件操作失败：请检查剩余空间、访问权限、文件占用与分卷完整性。"); }
         catch (Exception ex)
         {
@@ -345,6 +403,29 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
     }
     private static WorkerEvent Failed(string code, string message, int completed = 0, int skipped = 0, long bytes = 0) =>
         new() { Kind = "result", Code = code, Message = message, Completed = completed, Skipped = skipped, Bytes = bytes };
+
+    /// <summary>Share of the creation progress bar given to compressing; checking the result takes the rest.</summary>
+    private const int CompressShare = 85;
+
+    /// <summary>Reads the percentages 7-Zip redraws on one line. Only a number at the start of a redraw counts, so a file
+    /// name cannot be taken for progress, and nothing else of the output is kept.</summary>
+    private static void ReadProgress(TextReader reader, Action<int> report)
+    {
+        int last = 0, value = -1, next;
+        bool start = true;
+        while ((next = reader.Read()) >= 0)
+        {
+            char c = (char)next;
+            if (c is '\r' or '\n' or '\b') { start = true; value = -1; }
+            else if (start && c == ' ' && value < 0) { }
+            else if (start && char.IsAsciiDigit(c) && value < 100) value = Math.Max(value, 0) * 10 + c - '0';
+            else
+            {
+                if (start && c == '%' && value is > 0 and <= 100 && value > last) { last = value; report(value); }
+                start = false;
+            }
+        }
+    }
 
     private WorkerEvent Create(ArchiveRequest r, Action<WorkerEvent> emit, CancellationToken ct, TaskRecovery recovery)
     {
@@ -370,51 +451,114 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
         var expectedDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string payload = Path.Combine(staging, "payload");
         byte[] copyBuffer = new byte[131072];
-        long total = 0; int count = 0;
+        long total = 0; int count = 0, changing = 0;
         var targetDrive = new DriveInfo(Path.GetPathRoot(staging)!);
         // Sources are copied to an isolated snapshot. Reparse points are rejected and source files stay open
-        // without delete/write sharing until the copy completes. No wildcard, listfile or shell interpretation.
-        void CopySource(string source, string dest)
+        // without delete/write sharing until the copy completes. A file another program is writing, such as a log, is
+        // copied as it is at that moment and counted for the result. No wildcard or shell interpretation.
+        // Snapshot names are reserved in the recovery journal in batches, before the files are created. The snapshot itself
+        // is never made durable: it is temporary, and it is compared with what was read from the source.
+        const int PlannedNames = 256;
+        FileStream OpenSource(string source)
+        {
+            try
+            {
+                try { return output.OpenSourceFile(source); }
+                catch (IOException ex) when (SafeOutput.WindowsError(ex) is 32 or 33)
+                {
+                    var shared = output.OpenSourceFile(source, shared: true);
+                    changing++;
+                    return shared;
+                }
+            }
+            catch (IOException ex) when (SafeOutput.WindowsError(ex) is 32 or 33)
+            {
+                throw new ArchiveProblem("in-use", $"无法读取“{Path.GetFileName(source)}”：它正被其他程序独占使用。请关闭占用它的程序后重试。") { Entry = source };
+            }
+            catch (IOException ex) when (SafeOutput.WindowsError(ex) is 5)
+            {
+                throw new ArchiveProblem("access", $"没有读取“{Path.GetFileName(source)}”的权限。") { Entry = source };
+            }
+        }
+        // Reopening a new file waits for the security scanner, some 25 ms each on a typical machine. The copies of a batch
+        // are therefore locked and compared with their sources in parallel.
+        var copies = new List<(string Path, byte[] Hash)>();
+        long copiedBytes = 0;
+        void LockCopies()
+        {
+            var opened = new FileStream?[copies.Count];
+            try
+            {
+                Parallel.For(0, copies.Count, new ParallelOptions { MaxDegreeOfParallelism = 16, CancellationToken = ct }, i =>
+                {
+                    // Thousands of these handles remain open, so they carry no buffers of their own.
+                    var file = opened[i] = snapshot!.OpenSourceFile(copies[i].Path, bufferSize: 1);
+                    byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(131072);
+                    try
+                    {
+                        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                        int read;
+                        while ((read = file.Read(buffer)) != 0) { ct.ThrowIfCancellationRequested(); hash.AppendData(buffer, 0, read); }
+                        if (!hash.GetHashAndReset().SequenceEqual(copies[i].Hash)) throw new ArchiveProblem("integrity", "源数据快照校验失败，已停止创建。");
+                        file.Position = 0;
+                    }
+                    finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer); }
+                });
+            }
+            catch (AggregateException ex) { System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(ex.InnerExceptions[0]); }
+            finally { snapshotFiles.AddRange(opened.OfType<FileStream>()); }
+            copies.Clear(); copiedBytes = 0;
+        }
+        long announced = 0;
+        var plan = new List<(string Source, string Dest, bool Directory)>();
+        void Collect(string source, string dest)
         {
             ct.ThrowIfCancellationRequested(); SafeOutput.RejectReparse(source);
             if (++count > r.MaxEntries) throw new ArchiveProblem("limit", "源文件数超过本次安全限额。");
-            if (Directory.Exists(source))
+            bool directory = Directory.Exists(source);
+            plan.Add((source, dest, directory));
+            if (!directory) return;
+            output.PinDirectory(source, false);
+            foreach (var p in Directory.EnumerateFileSystemEntries(source)) Collect(p, Path.Combine(dest, Path.GetFileName(p)));
+        }
+        void CopySource(string source, string dest, bool directory, int done)
+        {
+            ct.ThrowIfCancellationRequested(); SafeOutput.RejectReparse(source);
+            if (directory)
             {
-                output.PinDirectory(source, false);
-                recovery.CreateDirectory(snapshot!, dest);
+                recovery.CreateDirectory(snapshot!, dest, flush: false);
                 snapshot!.PinDirectory(dest);
                 expectedDirectories.Add(Path.GetRelativePath(payload, dest).Replace('\\', '/'));
-                foreach (var p in Directory.EnumerateFileSystemEntries(source)) CopySource(p, Path.Combine(dest, Path.GetFileName(p)));
                 return;
             }
             output.PinDirectory(Path.GetDirectoryName(source)!, false);
-            using var input = output.OpenSourceFile(source);
+            using var input = OpenSource(source);
             SafeOutput.RejectReparse(source);
-            total = checked(total + input.Length);
+            long remaining = input.Length, copied = 0; // a file that grows while it is read is taken at its first length
+            total = checked(total + remaining);
             if (total > r.MaxBytes) throw new ArchiveProblem("limit", "源文件总大小超过本次安全限额。");
-            if (targetDrive.AvailableFreeSpace < input.Length)
+            if (targetDrive.AvailableFreeSpace < remaining)
                 throw new ArchiveProblem("disk-full", "临时磁盘剩余空间不足，无法准备源文件副本。");
             using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             using (var destStream = new FileStream(dest, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                recovery.TrackFile(dest, destStream);
                 int n;
-                while ((n = input.Read(copyBuffer)) != 0) { ct.ThrowIfCancellationRequested(); destStream.Write(copyBuffer, 0, n); digest.AppendData(copyBuffer, 0, n); }
+                while ((n = input.Read(copyBuffer, 0, (int)Math.Min(copyBuffer.Length, remaining))) != 0)
+                {
+                    ct.ThrowIfCancellationRequested(); destStream.Write(copyBuffer, 0, n); digest.AppendData(copyBuffer, 0, n);
+                    remaining -= n; copied += n;
+                    if (Environment.TickCount64 - announced < 200) continue;
+                    announced = Environment.TickCount64;
+                    emit(new() { Message = "准备：" + Path.GetFileName(source), Bytes = total - remaining, Completed = done - 1 });
+                }
                 File.SetLastWriteTime(destStream.SafeFileHandle, File.GetLastWriteTime(input.SafeFileHandle));
-                destStream.Flush(true);
             }
             byte[] expectedHash = digest.GetHashAndReset();
-            // Thousands of these handles remain open. Disable per-file buffering;
-            // one task-owned buffer serves all verification and cancellation checks.
-            var locked = snapshot!.OpenSourceFile(dest, bufferSize: 1);
-            snapshotFiles.Add(locked);
-            using var verificationHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            int read;
-            while ((read = locked.Read(copyBuffer)) != 0) { ct.ThrowIfCancellationRequested(); verificationHash.AppendData(copyBuffer, 0, read); }
-            if (!verificationHash.GetHashAndReset().SequenceEqual(expectedHash)) throw new ArchiveProblem("integrity", "源数据快照校验失败，已停止创建。");
-            locked.Position = 0;
-            expectedFiles.Add(Path.GetRelativePath(payload, dest).Replace('\\', '/'), (expectedHash, input.Length));
-            emit(new() { Message = "准备：" + Path.GetFileName(source), Bytes = total, Completed = count });
+            copies.Add((dest, expectedHash)); copiedBytes += copied;
+            expectedFiles.Add(Path.GetRelativePath(payload, dest).Replace('\\', '/'), (expectedHash, copied));
+            if (Environment.TickCount64 - announced < 200) return;
+            announced = Environment.TickCount64;
+            emit(new() { Message = "准备：" + Path.GetFileName(source), Bytes = total, Completed = done });
         }
         try
         {
@@ -432,15 +576,24 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
                 string name = Path.GetFileName(source.TrimEnd('\\'));
                 SafeOutput.Normalize(name);
                 string dest = Path.Combine(payload, name);
-                if (File.Exists(dest) || Directory.Exists(dest)) throw new ArchiveProblem("collision", "所选源文件有相同名称，请分开创建压缩包。");
+                if (payloadNames.Contains(name, StringComparer.OrdinalIgnoreCase)) throw new ArchiveProblem("collision", "所选源文件有相同名称，请分开创建压缩包。");
                 payloadNames.Add(name);
-                CopySource(source, dest);
+                Collect(source, dest);
             }
+            for (int i = 0; i < plan.Count; i++)
+            {
+                if (i % PlannedNames == 0 && plan.Skip(i).Take(PlannedNames).Where(p => !p.Directory).Select(p => p.Dest).ToArray() is { Length: > 0 } names)
+                    recovery.PlanFiles(names);
+                CopySource(plan[i].Source, plan[i].Dest, plan[i].Directory, i + 1);
+                if (copies.Count >= PlannedNames || copiedBytes >= 64L * 1024 * 1024) LockCopies();
+            }
+            LockCopies();
             using (var listStream = new FileStream(list, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 recovery.TrackFile(list, listStream);
                 using var writer = new StreamWriter(listStream, new UTF8Encoding(false));
-                foreach (var item in payloadNames) writer.WriteLine(item);
+                // Quoted: the encoder trims unquoted lines, which would lose a leading space in a name.
+                foreach (var item in payloadNames) writer.WriteLine($"\"{item}\"");
             }
             string excludes = Path.Combine(staging, "excludes.txt");
             using (var excludeStream = new FileStream(excludes, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -448,12 +601,15 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
                 recovery.TrackFile(excludes, excludeStream);
                 using var writer = new StreamWriter(excludeStream, new UTF8Encoding(false));
                 foreach (var guardPath in snapshot.GuardPaths.Where(p => p.StartsWith(payload + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
-                    writer.WriteLine(Path.GetRelativePath(payload, guardPath));
+                    writer.WriteLine($"\"{Path.GetRelativePath(payload, guardPath)}\"");
             }
             var start = new ProcessStartInfo(enginePath) { UseShellExecute = false, CreateNoWindow = true,
                 WorkingDirectory = payload, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
                 StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = Encoding.UTF8 };
-            string[] args = ["a", "-t" + r.Format, "-mx=" + Math.Clamp(r.Level, 0, 9), "-mmt=2", "-scsUTF-8", "-sccUTF-8", "-bd", "-bb0", "-y", "-spd", "-r"];
+            string[] args = ["a", "-t" + r.Format, "-mx=" + Math.Clamp(r.Level, 0, 9), 
+                // ZIP compresses each file on its own thread at little memory cost; 7z threads each need a large dictionary.
+                "-mmt=" + (r.Format == "zip" ? Math.Clamp(Environment.ProcessorCount / 2, 2, 8) : 2),
+                "-scsUTF-8", "-sccUTF-8", "-bso0", "-bsp1", "-bb0", "-y", "-spd", "-r"];
             foreach (var a in args) start.ArgumentList.Add(a);
             // ZIP's main name field must be portable even for readers that ignore Unicode extra fields.
             if (r.Format == "zip") start.ArgumentList.Add("-mcu=on");
@@ -466,10 +622,10 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
             }
             start.ArgumentList.Add("-x@" + excludes);
             start.ArgumentList.Add(encodedArchive); start.ArgumentList.Add("@" + list);
-            emit(new() { Message = "正在压缩；当前引擎无法提供准确总进度", Bytes = total });
+            emit(new() { Message = "正在压缩", Bytes = 0, Percent = 0 });
             using var process = Process.Start(start) ?? throw new IOException("无法启动压缩引擎。");
             using var cancel = ct.Register(() => { try { if (!process.HasExited) process.Kill(true); } catch (InvalidOperationException) { } });
-            var stdout = process.StandardOutput.ReadToEndAsync(); var stderr = process.StandardError.ReadToEndAsync();
+            var stdout = Task.Run(() => ReadProgress(process.StandardOutput, percent => emit(new() { Message = "正在压缩", Bytes = total / 100 * percent, Percent = percent * CompressShare / 100 }))); var stderr = process.StandardError.ReadToEndAsync();
             if (!string.IsNullOrEmpty(r.Password)) { process.StandardInput.WriteLine(r.Password); process.StandardInput.WriteLine(r.Password); }
             process.StandardInput.Close();
             process.WaitForExit(); Task.WaitAll(stdout, stderr);
@@ -477,9 +633,9 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
             // Never relay raw engine output: even error messages must not expose input secrets.
             if (process.ExitCode != 0) throw new ArchiveProblem("engine", "压缩引擎未成功完成，请检查源文件、目标空间和权限。");
             if (!File.Exists(encodedArchive)) throw new IOException("压缩引擎未生成输出。");
-            emit(new() { Message = "正在校验生成的压缩包", Bytes = total });
+            emit(new() { Message = "正在校验生成的压缩包", Bytes = 0, Percent = CompressShare });
             using var verifiedOutput = snapshot.OpenExistingTemporaryFile(encodedArchive);
-            long expectedLength = 0, actualLength = 0;
+            long expectedLength = 0, actualLength = 0, verified = 0, reported = 0;
             byte[]? expectedHash = null;
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -509,6 +665,10 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
                     actualLength = checked(actualLength + length);
                     if (actualLength > expectedLength) throw new ArchiveProblem("integrity", "生成包的条目长度超出源快照。");
                     hash.AppendData(new ReadOnlySpan<byte>((void*)data, length));
+                    verified += length;
+                    if (Environment.TickCount64 - reported < 200) return;
+                    reported = Environment.TickCount64;
+                    emit(new() { Message = "正在校验生成的压缩包", Bytes = verified, Percent = CompressShare + (int)Math.Min(99 - CompressShare, verified * (99d - CompressShare) / Math.Max(1, total)) });
                 }
                 created.Extract(files.Keys.ToArray(), id =>
                 {
@@ -537,7 +697,8 @@ public sealed class ArchiveEngine(string enginePath, Action<Exception>? diagnost
             }
             ct.ThrowIfCancellationRequested();
             output.CommitFile(final, tempArchive, target, false);
-            return new() { Kind = "result", Success = true, Path = target, Completed = count, Bytes = archiveLength, Message = "压缩完成：" + Path.GetFileName(target) };
+            return new() { Kind = "result", Success = true, Path = target, Completed = count, Bytes = archiveLength, Message = "压缩完成：" + Path.GetFileName(target)
+                + (changing > 0 ? $"；{changing:N0} 个文件正被其他程序写入，已按读取时的内容压缩" : "") };
         }
         finally
         {

@@ -28,14 +28,27 @@ public sealed class SafeOutput : IDisposable
     public SafeOutput(string root) : this(root, true) { }
     private SafeOutput(string root, bool create)
     {
-        Root = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
+        Root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)); // a drive root keeps its separator
         if (Root.Length < 3 || IsNetworkPath(Root)) throw new ArchiveProblem("unsafe-path", "请选择本地磁盘中的输出文件夹。");
         try { PinDirectory(Root, create); }
         catch { Dispose(); throw; }
     }
     internal static SafeOutput ExistingDirectory(string root) => new(root, false);
-    /// <summary>Output goes to local disks only; the application checks this before a task starts.</summary>
-    public static bool IsNetworkPath(string fullPath) => fullPath.StartsWith(@"\\", StringComparison.Ordinal);
+    private string RootPrefix => Path.EndsInDirectorySeparator(Root) ? Root : Root + Path.DirectorySeparatorChar;
+    /// <summary>Output goes to local disks only; the application checks this before a task starts.
+    /// Mapped network drives count as network locations.</summary>
+    public static bool IsNetworkPath(string fullPath)
+    {
+        if (fullPath.StartsWith(@"\\", StringComparison.Ordinal)) return true;
+        try { return Path.GetPathRoot(fullPath) is { Length: > 0 } drive && new DriveInfo(drive).DriveType == DriveType.Network; }
+        catch (ArgumentException) { return false; }
+    }
+    /// <summary>Win32 calls made here directly need the extended form for long paths; the worker has no long-path manifest.</summary>
+    private static string Extended(string path) =>
+        path.Length < 248 || path.StartsWith(@"\\", StringComparison.Ordinal) ? path : @"\\?\" + path;
+    /// <summary>Whether files here can carry a Zone.Identifier stream. FAT32 and exFAT cannot.</summary>
+    internal bool SupportsOriginMarker =>
+        !GetVolumeInformationByHandleW(held[Root].Directory, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, out uint flags, IntPtr.Zero, 0) || (flags & 0x40000) != 0;
     public static string Normalize(string key)
     {
         key = key.Replace('\\', '/').TrimEnd('/');
@@ -51,6 +64,17 @@ public sealed class SafeOutput : IDisposable
                 throw new ArchiveProblem("unsafe-path", "压缩包含 Windows 保留名称：" + key);
         }
         return key;
+    }
+    /// <summary>Drops the "." and empty components some tools write ("./a.txt", "d//b.txt"); they never change where an
+    /// entry goes. ".." and a leading slash stay, so <see cref="MapEntryKey"/> still refuses them. The root entry becomes ".".</summary>
+    public static string CleanEntryKey(string key)
+    {
+        string unified = key.Replace('\\', '/');
+        if (string.IsNullOrWhiteSpace(unified) || unified.StartsWith('/')) return key;
+        var parts = unified.Split('/');
+        if (!parts.Take(parts.Length - 1).Any(p => p is "" or ".") && parts[^1] != ".") return key;
+        string cleaned = string.Join('/', parts.Where(p => p is not ("" or ".")));
+        return cleaned.Length == 0 ? "." : unified.EndsWith('/') ? cleaned + "/" : cleaned;
     }
     /// <summary>Maps an archive entry name to a name Windows can store. Traversal, absolute
     /// paths and empty components are still refused; characters, trailing dots or spaces and
@@ -87,14 +111,14 @@ public sealed class SafeOutput : IDisposable
     public string Resolve(string key)
     {
         string p = Path.GetFullPath(Path.Combine(Root, Normalize(key).Replace('/', Path.DirectorySeparatorChar)));
-        if (!p.StartsWith(Root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        if (!p.StartsWith(RootPrefix, StringComparison.OrdinalIgnoreCase))
             throw new ArchiveProblem("unsafe-path", "路径超出目标文件夹。");
         return p;
     }
     public void PinDirectory(string path, bool protectContents = true)
     {
         path = Path.GetFullPath(path);
-        if (protectContents && !path.Equals(Root, StringComparison.OrdinalIgnoreCase) && !path.StartsWith(Root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        if (protectContents && !path.Equals(Root, StringComparison.OrdinalIgnoreCase) && !path.StartsWith(RootPrefix, StringComparison.OrdinalIgnoreCase))
             throw new ArchiveProblem("unsafe-path", "输出目录超出本次任务范围。");
         var pin = EnsureDirectory(path, create: protectContents);
         if (!protectContents || pin.Guard != null) return;
@@ -113,7 +137,7 @@ public sealed class SafeOutput : IDisposable
         SafeFileHandle handle;
         if (parent == null || parent == path)
         {
-            handle = CreateFileW(path, 0x00100081, 3, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+            handle = CreateFileW(Extended(path), 0x00100081, 3, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
             if (handle.IsInvalid) { int error = Marshal.GetLastWin32Error(); handle.Dispose(); throw NativeError(error); }
         }
         else
@@ -152,14 +176,15 @@ public sealed class SafeOutput : IDisposable
         try { RejectReparse(handle); return new FileStream(handle, FileAccess.ReadWrite, 131072, isAsync: false); }
         catch { handle.Dispose(); throw; }
     }
-    public FileStream OpenSourceFile(string fullPath, int bufferSize = 131072)
+    /// <param name="shared">Also accepts a file another program has open for writing.</param>
+    public FileStream OpenSourceFile(string fullPath, int bufferSize = 131072, bool shared = false)
     {
         fullPath = Path.GetFullPath(fullPath);
         string parent = Path.GetDirectoryName(fullPath)!;
         PinDirectory(parent, protectContents: false);
         var parentHandle = held[parent].Directory;
         RejectReparse(parentHandle);
-        var handle = OpenRelative(parentHandle, Path.GetFileName(fullPath), 0x00100081, 1, 1, 0x00200060, 0);
+        var handle = OpenRelative(parentHandle, Path.GetFileName(fullPath), 0x00100081, shared ? 7u : 1u, 1, 0x00200060, 0);
         try
         {
             RejectReparse(handle);
@@ -272,6 +297,10 @@ public sealed class SafeOutput : IDisposable
         if (status < 0) throw NativeError((int)RtlNtStatusToDosError(status));
     }
 
+    /// <summary>The Windows error behind a failure raised by this class or by .NET file calls; 0 when there is none.</summary>
+    internal static int WindowsError(Exception ex) => ex.InnerException is Win32Exception native ? native.NativeErrorCode
+        : ex is UnauthorizedAccessException ? 5 : ex.HResult >> 16 == unchecked((short)0x8007) ? ex.HResult & 0xffff : 0;
+
     private static bool Missing(IOException ex) => ex.InnerException is Win32Exception { NativeErrorCode: 2 or 3 };
 
     internal byte[]? ReadZoneIdentifier(string source)
@@ -336,7 +365,7 @@ public sealed class SafeOutput : IDisposable
     }
 
     /// <summary>One attribute query in place of File.Exists followed by Directory.Exists.</summary>
-    internal static bool PathExists(string path) => GetFileAttributesW(path) != uint.MaxValue;
+    internal static bool PathExists(string path) => GetFileAttributesW(Extended(path)) != uint.MaxValue;
 
     internal void WriteZoneIdentifier(string temporaryPath, byte[] data)
     {
@@ -446,7 +475,7 @@ public sealed class SafeOutput : IDisposable
     public static void RejectReparse(string path)
     {
         if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0) return;
-        using var handle = CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+        using var handle = CreateFileW(Extended(path), 0x80, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
         if (handle.IsInvalid) throw NativeError(Marshal.GetLastWin32Error());
         if (!GetFileInformationByHandleEx(handle, 9, out AttributeTagInformation info, (uint)Marshal.SizeOf<AttributeTagInformation>()))
             throw NativeError(Marshal.GetLastWin32Error());
@@ -511,6 +540,8 @@ public sealed class SafeOutput : IDisposable
     [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass, out AttributeTagInformation info, uint length);
     [DllImport("ntdll.dll")] private static extern int NtSetInformationFile(SafeFileHandle file, out IoStatus status, byte[] info, uint length, int infoClass);
+    [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetVolumeInformationByHandleW(SafeFileHandle file, IntPtr name, uint nameSize, IntPtr serial, IntPtr maximumComponent, out uint flags, IntPtr fileSystem, uint fileSystemSize);
     [DllImport("ntdll.dll")] private static extern int NtFlushBuffersFileEx(SafeFileHandle file, uint flags, IntPtr parameters, uint parametersSize, out IoStatus status);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern uint GetFileAttributesW(string path);

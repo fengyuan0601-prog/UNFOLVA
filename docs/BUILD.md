@@ -1,4 +1,4 @@
-# 构建启匣 1.1.3 公开版
+# 构建启匣 1.1.4 公开版
 
 准备 Windows x64、PowerShell 7、.NET SDK 10.0.404、MinGW-w64 UCRT64 的 GCC 和带 Unicode 构建工具的 NSIS。运行与验收还需要 .NET 10 Desktop Runtime x64。
 
@@ -10,7 +10,7 @@
 
 程序以 ReadyToRun 预编译发布，首次还原会从 nuget.org 下载与 SDK 对应的 Microsoft.NETCore.App.Crossgen2 包。右键菜单和卸载程序使用的格式清单由构建脚本从 `ArchiveFormats.Extensions` 生成，不单独维护。
 
-scripts/test-public-engine.ps1 的 Payload 指向 build.json 中的发布负载，Scratch 指向全新验收目录。可选 Fixtures 指向本地 RAR 和压缩 TAR 测试样本目录。scripts/test-audit-fixes.ps1 用同样的 Payload 与 Scratch 参数检查 1.1.1 和 1.1.2 的修复项，全部通过时退出码为 0。
+scripts/test-public-engine.ps1 的 Payload 指向 build.json 中的发布负载，Scratch 指向全新验收目录。可选 Fixtures 指向本地 RAR 和压缩 TAR 测试样本目录。scripts/test-audit-fixes.ps1 用同样的 Payload 与 Scratch 参数检查 1.1.1、1.1.2 和 1.1.4 的修复项，全部通过时退出码为 0。
 
 ## 可复现构建
 

@@ -16,6 +16,8 @@ internal sealed partial class NativeArchive : IDisposable
     private readonly Input input;
     private ExceptionDispatchInfo? callbackError;
     private nint archive;
+    // Until the password has opened something, a damaged-data result most likely means it is wrong.
+    private bool passwordUsed, passwordProven;
     public bool Solid { get; }
     public int Count { get; }
 
@@ -36,6 +38,7 @@ internal sealed partial class NativeArchive : IDisposable
             Validate(GetArchiveInfo(archive, out uint count, out int solid), "integrity", "压缩包目录不完整，请检查分卷。");
             Count = checked((int)count);
             Solid = solid != 0;
+            passwordProven = passwordUsed; // encrypted headers were readable
         }
         catch { Dispose(); throw; }
     }
@@ -96,8 +99,11 @@ internal sealed partial class NativeArchive : IDisposable
             {
                 cancellation.ThrowIfCancellationRequested();
                 if (result == 9) throw new ArchiveProblem("password", "压缩包需要密码，或当前密码无法解密。");
+                // The decoder reports a 7z block it cannot unpack without starting an entry, so there may be no active one.
+                if (result != 0 && passwordUsed && !passwordProven && (active < 0 || GetItem(active).Encrypted)) throw WrongPassword();
                 if (result != 0 || active < 0)
                     throw new ArchiveProblem("integrity", "条目校验失败，请检查密码、分卷或压缩包完整性。");
+                if (passwordUsed && !passwordProven && GetItem(active) is { Encrypted: true, Size: > 0 }) passwordProven = true;
                 finish();
                 active = -1;
                 itemIndex++;
@@ -156,11 +162,14 @@ internal sealed partial class NativeArchive : IDisposable
         {
             cancellation.ThrowIfCancellationRequested();
             if (string.IsNullOrEmpty(password)) throw new ArchiveProblem("password", "此压缩包需要密码。");
+            passwordUsed = true;
             value = Marshal.StringToBSTR(password);
             return 0;
         }
         catch (Exception ex) { return Fail(ex); }
     }
+
+    private static ArchiveProblem WrongPassword() => new("password", "密码不正确，或压缩包已损坏。");
 
     private int CheckCancellation() => cancellation.IsCancellationRequested ? Abort : 0;
 
@@ -176,7 +185,7 @@ internal sealed partial class NativeArchive : IDisposable
         callbackError?.Throw();
         if (result == OutOfMemory)
             throw new ArchiveProblem("memory-limit", "解码所需内存超过当前可用额度。");
-        if (result != 0) throw new ArchiveProblem(code, message);
+        if (result != 0) throw passwordUsed && !passwordProven ? WrongPassword() : new ArchiveProblem(code, message);
     }
 
     public void Dispose()

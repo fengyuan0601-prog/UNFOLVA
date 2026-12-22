@@ -46,7 +46,8 @@ public sealed record WorkerEvent
     public string? Code { get; init; }
     public string? Path { get; init; }
     public long Bytes { get; init; }
-    public long? TotalBytes { get; init; }
+    // Progress of the whole task, 0-100; absent while the total is unknown.
+    public int? Percent { get; init; }
     public int Completed { get; init; }
     public int Skipped { get; init; }
     public string? FailedEntry { get; init; }
@@ -85,4 +86,6 @@ public static class Display
 public sealed class ArchiveProblem(string code, string message) : Exception(message)
 {
     public string Code { get; } = code;
+    public string? Entry { get; init; }
+    public int? EntryId { get; init; }
 }

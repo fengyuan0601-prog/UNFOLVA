@@ -24,6 +24,7 @@ public sealed class FileRow : INotifyPropertyChanged
     public string Name { get; }
     public int Id => entry?.Id ?? -1;
     public bool Folder => directory != null;
+    public bool Link => entry?.Link == true;
     public string Glyph => Folder ? "\uE8B7" : "\uE8A5";
     public long Bytes => Folder ? directory!.Bytes : entry?.Size ?? -1;
     public DateTime? Timestamp => entry?.Modified;

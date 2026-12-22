@@ -290,6 +290,7 @@ public sealed partial class MainWindow
     {
         if (expanded is not { } row) return;
         if (row.Folder) { row.SetCheck("目录项无独立校验"); return; }
+        if (row.Link) { row.SetCheck("链接条目不校验"); return; }
         var test = verification;
         if (test == null || test.Selected != null && !test.Selected.Contains(row.Id))
         {

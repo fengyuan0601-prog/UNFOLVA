@@ -78,7 +78,7 @@ if ($LASTEXITCODE -eq 0 -and $commitTime -match '^\d+$') { $stamp=[DateTimeOffse
 Get-ChildItem $payload -Recurse -Force | ForEach-Object { $_.LastWriteTimeUtc=$stamp }
 # The wizard bitmaps are embedded as files too; their checkout time would otherwise differ per clone.
 Get-Item -LiteralPath "$root\assets\installer-header.bmp","$root\assets\installer-sidebar.bmp" | ForEach-Object { $_.LastWriteTimeUtc=$stamp }
-$setup=Join-Path $Work 'Unfolva-1.1.3-Public-Setup.exe'
+$setup=Join-Path $Work 'Unfolva-1.1.4-Public-Setup.exe'
 & $Nsis "/DPAYLOAD_DIR=$payload" "/DOUTPUT_FILE=$setup" "/DUNINSTALL_FILES=$Work\uninstall-files.nsh" "/DOPEN_WITH_EXTENSIONS=$Work\open-with-extensions.nsh" "$root\installer\Public.nsi"
 if ($LASTEXITCODE) { throw 'Public installer compilation failed' }
 [pscustomobject]@{setup=$setup;payload=$payload;sha256=(Get-FileHash -LiteralPath $setup).Hash} |

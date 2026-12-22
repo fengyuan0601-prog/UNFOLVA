@@ -28,8 +28,10 @@ public sealed class TaskRecovery : IDisposable
         }
     }
 
-    internal void CreateDirectory(SafeOutput scope, string path, string? encoderName = null) =>
-        Append(new(path, scope.CreateRecoveryDirectory(path), true, encoderName));
+    /// <param name="flush">False when a later flushed record of the same task will cover this one. A power loss in
+    /// between can only leave an empty folder in the private work area.</param>
+    internal void CreateDirectory(SafeOutput scope, string path, string? encoderName = null, bool flush = true) =>
+        Append(new(path, scope.CreateRecoveryDirectory(path), true, encoderName), flush);
 
     internal long TrackFile(string path, FileStream stream) =>
         Append(new(path, SafeOutput.RecoveryIdentity(stream.SafeFileHandle), false, null));
@@ -60,12 +62,12 @@ public sealed class TaskRecovery : IDisposable
         catch (IOException) { /* A stale temporary name cannot match the committed file. */ }
     }
 
-    private long Append(Entry entry)
+    private long Append(Entry entry, bool flush = true)
     {
         EnsureJournal();
         long offset = journal!.Seek(0, SeekOrigin.End);
         journal!.Write(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(entry, RecoveryContext.Default.Entry) + "\n"));
-        journal.Flush(flushToDisk: true);
+        journal.Flush(flushToDisk: flush);
         return offset;
     }
 

@@ -90,7 +90,9 @@ static HRESULT Deliver(const std::wstring& content) {
     return transferred==size?S_OK:E_FAIL;
 }
 // The handoff runs on its own thread so that Explorer never waits for the application to start.
-// The thread holds a reference to this DLL, so Explorer cannot unload it while the thread runs.
+// The thread holds a reference to this DLL, so Explorer cannot unload it while the thread runs. It also counts as a
+// lock: the Windows 11 menu runs in a surrogate process that may exit once DllCanUnloadNow says so, which would drop
+// the selection of an application that is still starting.
 static DWORD WINAPI HandoffThread(void* parameter) {
     std::unique_ptr<std::wstring> content(static_cast<std::wstring*>(parameter));
     HRESULT hr=E_FAIL;
@@ -99,14 +101,16 @@ static DWORD WINAPI HandoffThread(void* parameter) {
     if(FAILED(hr))
         MessageBoxW(nullptr,L"启匣没有启动，所选项目未能交给启匣。请稍后重试；如果仍然失败，请重新安装启匣。",
                     L"启匣 UNFOLVA",MB_OK|MB_ICONWARNING|MB_SETFOREGROUND);
+    locks--;
     FreeLibraryAndExitThread(moduleHandle,0);
 }
 static HRESULT StartHandoff(std::wstring content) {
     HMODULE self=nullptr;
     if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,reinterpret_cast<LPCWSTR>(&HandoffThread),&self)) return HRESULT_FROM_WIN32(GetLastError());
     auto job=new(std::nothrow) std::wstring(std::move(content));
+    locks++;
     HANDLE thread=job ? CreateThread(nullptr,0,HandoffThread,job,0,nullptr) : nullptr;
-    if(!thread) { DWORD error=job?GetLastError():ERROR_OUTOFMEMORY; delete job; FreeLibrary(self); return HRESULT_FROM_WIN32(error); }
+    if(!thread) { DWORD error=job?GetLastError():ERROR_OUTOFMEMORY; delete job; locks--; FreeLibrary(self); return HRESULT_FROM_WIN32(error); }
     CloseHandle(thread); return S_OK;
 }
 // Which commands apply to a selection. Only names and shell attributes are read: no archive is opened.

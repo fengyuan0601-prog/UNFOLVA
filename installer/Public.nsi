@@ -4,8 +4,8 @@
 !include "FileFunc.nsh"
 !include "x64.nsh"
 !include "WinVer.nsh"
-!define VERSION "1.1.3"
-!define TITLE "启匣 UNFOLVA 1.1.3 公开版"
+!define VERSION "1.1.4"
+!define TITLE "启匣 UNFOLVA 1.1.4 公开版"
 !define UNINSTALL "Software\Microsoft\Windows\CurrentVersion\Uninstall\UnfolvaPublic"
 !define RUNTIME_URL "https://dotnet.microsoft.com/download/dotnet/10.0"
 Name "${TITLE}"
@@ -16,7 +16,7 @@ ManifestDPIAware true
 SetFont "Microsoft YaHei UI" 10
 SetCompressor /SOLID zlib
 BrandingText "UNFOLVA · 本地处理，免费无广告"
-VIProductVersion "1.1.3.0"
+VIProductVersion "1.1.4.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${TITLE}"
 VIAddVersionKey /LANG=2052 "FileDescription" "启匣 UNFOLVA 公开版安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "${VERSION}"
@@ -43,7 +43,7 @@ Var UpgradeCommitted
 !define MUI_TEXTCOLOR "18353C"
 !define MUI_INSTFILESPAGE_COLORS "18353C F7FAF9"
 !define MUI_WELCOMEPAGE_TITLE "欢迎使用启匣公开版"
-!define MUI_WELCOMEPAGE_TEXT "本地压缩与解压 · 免费无广告$\r$\n$\r$\n安装前请关闭启匣公开版及其任务。从公开版 1.0、1.1、1.1.1 或 1.1.2 升级时会保留原设置、Windows 关联和可回退的旧程序文件。$\r$\n$\r$\n安装目录：$INSTDIR"
+!define MUI_WELCOMEPAGE_TEXT "本地压缩与解压 · 免费无广告$\r$\n$\r$\n安装前请关闭启匣公开版及其任务。从公开版 1.0、1.1、1.1.1、1.1.2 或 1.1.3 升级时会保留原设置、Windows 关联和可回退的旧程序文件。$\r$\n$\r$\n安装目录：$INSTDIR"
 !define MUI_FINISHPAGE_TITLE "启匣公开版已安装"
 !define MUI_FINISHPAGE_TEXT "从开始菜单打开“启匣 UNFOLVA 公开版”。$\r$\n$\r$\n升级时，旧版程序文件备份保存在安装目录旁的 UNFOLVA-Public-<旧版本>-Backup 文件夹。"
 !insertmacro MUI_PAGE_WELCOME
@@ -172,17 +172,28 @@ Section "启匣公开版"
     ${AndIf} $PreviousVersion != "1.1"
     ${AndIf} $PreviousVersion != "1.1.1"
     ${AndIf} $PreviousVersion != "1.1.2"
+    ${AndIf} $PreviousVersion != "1.1.3"
+    ${AndIf} $PreviousVersion != "${VERSION}" ; running the same version again repairs it
       StrCpy $PreviousVersion ""
     ${EndIf}
     ${If} $PreviousDir != $INSTDIR
     ${OrIf} $PreviousVersion == ""
     ${OrIfNot} ${FileExists} "$INSTDIR\Unfolva.Public.exe"
-      MessageBox MB_OK|MB_ICONINFORMATION "安装目录已被占用，或已安装此版本。请从 Windows 设置检查启匣公开版。" /SD IDOK
+      MessageBox MB_OK|MB_ICONINFORMATION "安装目录已被占用，或已安装更新的版本。请从 Windows 设置检查启匣公开版。" /SD IDOK
       SetErrorLevel 3
       Abort
     ${EndIf}
     StrCpy $RollbackDir "$INSTDIR-$PreviousVersion-Backup"
     System::Call 'kernel32::GetFileAttributesW(w "$RollbackDir") i.r0'
+    ; An earlier repair can leave the menu component behind while Explorer has it loaded. That must not block the next one.
+    ${If} $PreviousVersion == "${VERSION}"
+      StrCpy $1 2
+      ${DoWhile} $0 != -1
+        StrCpy $RollbackDir "$INSTDIR-$PreviousVersion-Backup-$1"
+        System::Call 'kernel32::GetFileAttributesW(w "$RollbackDir") i.r0'
+        IntOp $1 $1 + 1
+      ${Loop}
+    ${EndIf}
     ${If} $0 != -1
       MessageBox MB_OK|MB_ICONSTOP "已存在旧版 $PreviousVersion 的备份目录。请将它备份到其他位置后重试。$\r$\n$RollbackDir" /SD IDOK
       SetErrorLevel 3
@@ -227,6 +238,17 @@ Section "启匣公开版"
   WriteRegDWORD HKCU "${UNINSTALL}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL}" "NoRepair" 1
   IfErrors metadataFailed
+  ; After a repair the replaced copy is the same version, so it is no use as a rollback. Remove its program files;
+  ; anything else that was in the folder stays there.
+  ${If} $PreviousVersion == "${VERSION}"
+  ${AndIf} $RollbackDir != ""
+    StrCpy $0 $INSTDIR
+    StrCpy $INSTDIR $RollbackDir
+    !include "${UNINSTALL_FILES}"
+    Delete "$INSTDIR\Uninstall-Public.exe"
+    RMDir "$INSTDIR"
+    StrCpy $INSTDIR $0
+  ${EndIf}
   ; Windows 11 top-level menu: offered in an interactive install when it is not yet enabled for this
   ; folder (state 11). Enabling needs administrator approval, so a silent install never asks; it can
   ; also be enabled later in Settings.

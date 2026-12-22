@@ -357,11 +357,11 @@ public sealed partial class MainWindow : Window
     }
     private static bool ValidDestination(string value)
     {
-        try { return Path.IsPathFullyQualified(value) && Path.GetFullPath(value).Length > 3; } catch { return false; }
+        try { return Path.IsPathFullyQualified(value) && Path.GetFullPath(value).Length >= 3; } catch { return false; }
     }
     // The worker writes to local disks only. Say so in the dialog rather than when the task starts.
     private static string? DestinationProblem(string value, string invalid) =>
-        !ValidDestination(value) ? invalid : SafeOutput.IsNetworkPath(Path.GetFullPath(value)) ? "暂不支持网络位置。请选择本地磁盘中的文件夹。" : null;
+        !ValidDestination(value) ? invalid : SafeOutput.IsNetworkPath(Path.GetFullPath(value)) ? "暂不支持网络位置，包括映射的网络驱动器。请选择本地磁盘中的文件夹。" : null;
     private Task ExtractDialog(bool askDestination = false)
     {
         if (archive.Length == 0) return Task.CompletedTask;
@@ -503,8 +503,8 @@ public sealed partial class MainWindow : Window
                             Dispatcher.BeginInvoke(() =>
                             {
                                 if (closing || !ReferenceEquals(active, runCancellation)) return;
-                                TaskDetail.Text = $"{update.Message}{Environment.NewLine}{Display.Bytes(update.Bytes)} · 已完成 {update.Completed:N0} 个";
-                                if (update.TotalBytes is > 0) { Progress.IsIndeterminate = false; Progress.Value = Math.Clamp(100d * update.Bytes / update.TotalBytes.Value, 0, 100); }
+                                TaskDetail.Text = $"{update.Message}{Environment.NewLine}{Display.Bytes(update.Bytes)}{(update.Completed > 0 ? $" · 已完成 {update.Completed:N0} 个" : "")}{(update.Percent is int shown ? $" · {shown}%" : "")}";
+                                if (update.Percent is int percent) { Progress.IsIndeterminate = false; Progress.Value = percent; }
                                 else Progress.IsIndeterminate = true;
                                 UpdateOpenDetails();
                             });
@@ -657,7 +657,7 @@ public sealed partial class MainWindow : Window
             var box = new CheckBox { Content = extension, IsChecked = state.Extensions.Contains(extension), Margin = new Thickness(0, 4, 16, 4) }; extensions.Add((extension, box)); extPanel.Children.Add(box);
         }
         extPanel.IsEnabled = !Program.IsBrowserCandidate; dialog.Add(extPanel);
-        dialog.Note("BZ2、XZ、Zstandard 当前读取其中的 TAR 内容；独立 GZip 可解出单个文件。创建格式为 ZIP 和 7z。");
+        dialog.Note("GZip、BZ2、XZ、Zstandard 可以是压缩的 TAR，也可以是单个压缩文件。创建格式为 ZIP 和 7z。");
         // Windows lists an application as a default only once it is registered, so this button registers at once.
         // Closing the dialog keeps that registration: the default may already have been chosen in Windows Settings.
         var defaults = new Button { Content = "设为默认压缩软件（立即生效）", HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 0, 8) };

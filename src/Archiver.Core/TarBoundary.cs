@@ -5,20 +5,41 @@ namespace Ideorin.Archiver.Core;
 /// <summary>Validates the materialized TAR through its end marker and padding, including PAX size overrides.</summary>
 internal static class TarBoundary
 {
-    public static int Validate(Stream input, int maxEntries, CancellationToken cancellation)
+    /// <summary>True when the stream starts with a TAR header (its checksum matches). Leaves the position at the start.</summary>
+    public static bool StartsWithHeader(Stream input)
     {
+        byte[] header = new byte[512];
+        input.Position = 0;
+        int length = input.ReadAtLeast(header, header.Length, throwOnEndOfStream: false);
+        input.Position = 0;
+        if (length < 512 || header.All(b => b == 0)) return false;
+        try { return ChecksumMatches(header); } catch (ArchiveProblem) { return false; }
+    }
+
+    private static bool ChecksumMatches(byte[] header)
+    {
+        long checksum = Number(header.AsSpan(148, 8), binary: false);
+        int unsignedSum = 0, signedSum = 0;
+        for (int i = 0; i < 512; i++) { unsignedSum += i is >= 148 and < 156 ? 32 : header[i]; signedSum += i is >= 148 and < 156 ? 32 : (sbyte)header[i]; }
+        return checksum == unsignedSum || checksum == signedSum;
+    }
+
+    /// <param name="missingEnd">The TAR stops cleanly after an entry but has no end marker. Some tools write such files,
+    /// and one cut off exactly between entries looks the same, so callers tell the user.</param>
+    public static int Validate(Stream input, int maxEntries, CancellationToken cancellation, out bool missingEnd)
+    {
+        missingEnd = false;
         byte[] header = new byte[512]; long? globalSize = null, localSize = null;
         bool localOverride = false, pendingMetadata = false; int entries = 0, metadataChain = 0; long headers = 0;
         while (true)
         {
             cancellation.ThrowIfCancellationRequested();
+            if (input.Position == input.Length && entries > 0 && !pendingMetadata) { missingEnd = true; return entries; }
             if (input.Length - input.Position < 512) throw Invalid();
             input.ReadExactly(header);
             if (header.All(b => b == 0))
             {
-                if (input.Length - input.Position < 512) throw Invalid();
-                input.ReadExactly(header);
-                if (header.Any(b => b != 0)) throw Invalid();
+                // The standard asks for two zero blocks; some tools write one. Whatever follows must still be zero.
                 byte[] tail = new byte[131072]; int read;
                 while ((read = input.Read(tail)) != 0)
                 {
@@ -28,10 +49,7 @@ internal static class TarBoundary
                 if (pendingMetadata) throw Invalid();
                 return entries;
             }
-            long checksum = Number(header.AsSpan(148, 8), binary: false);
-            int unsignedSum = 0, signedSum = 0;
-            for (int i = 0; i < 512; i++) { unsignedSum += i is >= 148 and < 156 ? 32 : header[i]; signedSum += i is >= 148 and < 156 ? 32 : (sbyte)header[i]; }
-            if (checksum != unsignedSum && checksum != signedSum) throw Invalid();
+            if (!ChecksumMatches(header)) throw Invalid();
             if (++headers > 4L * maxEntries + 32) throw new ArchiveProblem("limit", "TAR 头部数量超过本次安全限额。");
             long size = Number(header.AsSpan(124, 12)); byte kind = header[156];
             if (kind == 'S') throw new ArchiveProblem("format", "此版本不读取 GNU 稀疏 TAR 条目。");
@@ -106,5 +124,5 @@ internal static class TarBoundary
             offset = end;
         }
     }
-    private static ArchiveProblem Invalid() => new("integrity", "内层不是完整的单个 TAR，或结束标记后仍有额外内容。");
+    private static ArchiveProblem Invalid() => new("integrity", "TAR 内容不完整或已损坏，或结束标记后仍有额外内容。");
 }
